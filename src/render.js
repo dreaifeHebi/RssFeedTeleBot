@@ -1,10 +1,9 @@
-import { DomUtils as dom, parseDocument } from 'htmlparser2';
+import { DomHandler, DomUtils as dom, Parser, parseDocument } from 'htmlparser2';
 import { validateFeedUrl } from './feeds.js';
-import { defang, escapeHtml, renderFeedMessage } from './telegram.js';
+import { defang, escapeHtml, href, renderFeedMessage } from './telegram.js';
 
 const count = text => [...text].length;
 const clip = (text, n) => [...text].slice(0, n).join('').trimEnd();
-const href = url => url?.length <= 2048 && /^https?:\/\//i.test(url) && URL.canParse(url) ? url : '';
 const anchor = (url, label) => href(url) ? `<a href="${escapeHtml(url)}">${label}</a>` : label;
 
 export function normalizeForDedup(text) {
@@ -121,32 +120,60 @@ function content(root, x = true) {
   } };
 }
 
-const find = (root, tag) => dom.findOne(n => n.name === tag, root.children);
-function extract(root, cls) {
-  const node = dom.findOne(n => n.attribs.class?.split(/\s+/).includes(cls), root.children);
-  if (node) dom.removeElement(node);
-  return node;
+// RSSHub can append a zero width after a real width. The DOM keeps only the first.
+class MediaHandler extends DomHandler {
+  onattribute(name, value) {
+    if ((name === 'width' || name === 'height') && value === '0') this.zeroSize = true;
+  }
+  onopentag(name, attrs) {
+    if (this.zeroSize && (name === 'img' || name === 'video')) attrs.hidden = '';
+    this.zeroSize = false;
+    super.onopentag(name, attrs);
+  }
 }
 
-function mediaList(root, quote, enclosures = []) {
-  const media = new Map();
-  function valid(url) {
-    if (!/^https?:\/\//i.test(url)) return;
-    try { return validateFeedUrl(url); } catch { return; }
+const find = (root, tag) => dom.findOne(n => n.name === tag, root.children);
+function extractAll(root, cls) {
+  const nodes = dom.findAll(n => n.attribs.class?.split(/\s+/).includes(cls), root.children);
+  for (const node of nodes) dom.removeElement(node);
+  return nodes;
+}
+
+function mediaUrl(src) {
+  if (!/^https?:\/\//i.test(src)) return;
+  let url;
+  try { url = new URL(validateFeedUrl(src)); } catch { return; }
+  if (/(^|\.)twimg\.com\.?$/.test(url.hostname)) {
+    if (/\/(?:profile_images|sticky\/default_profile_images|emoji)\//i.test(url.pathname)) return;
+    if (url.pathname.startsWith('/media/') && url.searchParams.get('name') === 'orig') url.searchParams.set('name', 'large');
+  }
+  return url.href;
+}
+
+function mediaList(root, references, enclosures = []) {
+  const media = new Map(), excluded = new Set();
+  // RSSHub can repeat referenced media in prefixes and enclosures.
+  function exclude(src) {
+    const url = mediaUrl(src);
+    if (url) excluded.add(url);
+  }
+  for (const { name, attribs } of dom.findAll(n => ['img','video','source'].includes(n.name), references)) {
+    exclude(attribs.src);
+    if (name === 'video') exclude(attribs.poster);
   }
   function add(type, src, poster) {
     if (media.size >= 10) return;
-    const url = valid(src), cover = valid(poster);
-    if (url) media.set(url, cover ? { type, url, poster: cover } : { type, url });
-    else if (cover) media.set(cover, { type: 'photo', url: cover });
+    const url = mediaUrl(src);
+    if (excluded.has(url)) return;
+    const cover = mediaUrl(poster);
+    if (url) media.set(url, cover && !excluded.has(cover) ? { type, url, poster: cover } : { type, url });
+    else if (cover && !excluded.has(cover)) media.set(cover, { type: 'photo', url: cover });
   }
-  for (const tree of [root, quote].filter(Boolean)) {
-    for (const node of dom.findAll(n => n.name === 'img' || n.name === 'video', tree.children)) {
-      const { hidden, width, height, src, poster } = node.attribs;
-      if (hidden != null || width === '0' || height === '0') continue;
-      if (node.name === 'img') add('photo', src);
-      else add('video', src || find(node, 'source')?.attribs.src, poster);
-    }
+  for (const node of dom.findAll(n => n.name === 'img' || n.name === 'video', root.children)) {
+    const { hidden, width, height, src, poster } = node.attribs;
+    if (hidden != null || (width > 0 && width <= 64 && height > 0 && height <= 64)) continue;
+    if (node.name === 'img') add('photo', src);
+    else add('video', src || find(node, 'source')?.attribs.src, poster);
   }
   for (const { url, type } of enclosures) {
     if (/^video\//i.test(type) || /\.(mp4|mov|webm|m4v)([?#]|$)/i.test(url)) add('video', url);
@@ -158,9 +185,14 @@ function mediaList(root, quote, enclosures = []) {
 const repost = /^(?:RT\s+|🔁\s*)(?:([^:\n]+?)\s*[:\n]\s*)?/id;
 const reply = /^(?:Re\s+|↩️?\s*)/i;
 export function parseRichItem(item, x = true) {
-  const root = parseDocument(item.rawHtml || '');
-  const context = x && extract(root, 'rsshub-reply-context'), quoted = x && extract(root, 'rsshub-quote');
-  const replyParents = context ? dom.findAll(n => n.name === 'blockquote', context.children).map(block => {
+  const handler = new MediaHandler();
+  new Parser(handler).end(item.rawHtml || '');
+  const { root } = handler;
+  const rssBody = !x && content(root, false);
+  const contexts = extractAll(root, 'rsshub-reply-context'), quotes = extractAll(root, 'rsshub-quote');
+  const media = mediaList(root, [...contexts, ...quotes], item.enclosures);
+  const quoted = x && quotes[0];
+  const replyParents = x ? dom.findAll(n => n.name === 'blockquote', contexts).map(block => {
     const first = dom.findOne(n => ['a','p','code','pre'].includes(n.name), block.children);
     const author = first?.name === 'a' && dom.textContent(block).trimStart().startsWith(dom.textContent(first)) ? first : null;
     const authorName = author && content(author).text;
@@ -172,7 +204,6 @@ export function parseRichItem(item, x = true) {
     const html = paragraphs.map((p, i) => p.html(i ? 0 : skip)).join('\n');
     return { authorName, authorUrl: href(author?.attribs.href), text, html };
   }) : [];
-  const media = mediaList(root, quoted, item.enclosures);
   let quote;
   if (quoted) {
     const small = dom.findOne(n => n.name === 'small' && /^Link\s*:/i.test(dom.textContent(n).trim()), quoted.children);
@@ -183,7 +214,7 @@ export function parseRichItem(item, x = true) {
     quote = { quoteUrl: quoteUrl || (header && body.linkAt(0)), authorName: header?.[1],
       text: body.text.slice(skip), html: body.html(skip) };
   }
-  const main = content(root, x);
+  const main = rssBody || content(root);
   const title = dom.textContent(parseDocument((item.title || '').replaceAll('<', '&lt;'))).trim();
   const text = main.raw || (x && (media.length || quote) ? '' : title);
   const rt = x ? main.header(repost, text) : null;

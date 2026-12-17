@@ -5,6 +5,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { fixture, fakeFetch, rss } from './support.js';
 import { parseFeed } from '../src/feeds.js';
 import { parseRichItem, renderPayload } from '../src/render.js';
+import { deliverPayload } from '../src/telegram.js';
 
 const link = 'https://x.com/owner/status/7';
 const divider = '\n'+'\u2508'.repeat(10)+'\n';
@@ -135,7 +136,7 @@ test('Atom XHTML preserves mixed content and renders embedded images and typed e
 test('native quotes, reposts and parent replies separate headers, strip boilerplate and safely format HTML', () => {
   const quoted = render('Hi&nbsp;&amp; &#x1F600; <script>bad</script><a href="javascript:bad">link</a>'+quote);
   assert.equal(quoted.plainText,'Hi & 😀 link');
-  assert.deepEqual(quoted.media,[{type:'photo',url:photo}]);
+  assert.deepEqual(quoted.media,[]);
   assert.match(quoted.bodyHtml,/Hi &amp; 😀 link\n<blockquote>💬 <a href="https:\/\/x.com\/author\/status\/4">Alice &amp; Co<\/a>\n<i>quoted<\/i>/);
   assert.doesNotMatch(quoted.bodyHtml,/Link:|Synthetic|bad|\(\)|- - -/);
   assert.match(render('Hi'+quote.replace('quoted','字'.repeat(201))).bodyHtml,/<blockquote expandable>/);
@@ -246,6 +247,69 @@ test('ordinary RSS and YouTube defang mentions in bodies, titles and footers wit
   }
 });
 
+test('quotes and quote-replies send only the author’s media, including when RSSHub repeats a video prefix', async t => {
+  const methods = [];
+  const {sent} = fakeFetch(t,undefined,(_,url)=>{
+    methods.push(url.split('/').at(-1));
+    return Response.json({ok:true});
+  });
+  const prefix = `<video width="1280" src="${video}" width="0"></video>`;
+  const quoted = quote.replace('<small>',`<video src="${video}"></video><small>`);
+  const parent = '<div class="rsshub-reply-context"><blockquote>Parent<img src="https://cdn.test/parent.jpg"></blockquote></div>';
+  for (const body of ['My thoughts',parent+'Re My thoughts']) {
+    const payload = render(prefix+body+quoted);
+    assert.equal(payload.plainText,'My thoughts');
+    assert.deepEqual(payload.media,[]);
+    await deliverPayload('123:fake',-1,null,payload);
+    assert.equal(methods.at(-1),'sendMessage');
+    assert.deepEqual(sent.at(-1).link_preview_options,{is_disabled:true});
+    assert.equal(sent.at(-1).text,payload.bodyHtml);
+  }
+  const own = 'https://cdn.test/own.jpg';
+  for (const body of ['My thoughts','RT Alice<br>','🔁 Alice<br>']) {
+    const payload = render(body+`<img src="${own}">`+quote);
+    assert.deepEqual(payload.media,[{type:'photo',url:own}]);
+    await deliverPayload('123:fake',-1,null,payload);
+    assert.equal(methods.at(-1),'sendPhoto');
+    assert.equal(sent.at(-1).photo,own);
+  }
+});
+
+test('all quote and reply media are excluded from visible duplicates, posters and enclosures after normalization',()=>{
+  const orig = 'https://pbs.twimg.com/media/Abc123?format=png&name=orig';
+  const large = orig.replace('orig','large');
+  const poster = 'https://cdn.test/poster.png', other = 'https://cdn.test/other.mp4';
+  const rawHtml = `<div class="rsshub-reply-context"><blockquote>First<img src="${photo}"></blockquote></div>
+    <div class="rsshub-reply-context"><blockquote>Second<video poster="${poster}"><source src="${other}"></video></blockquote></div>
+    Re Hello<img src="${photo}"><img src="${large}"><video src="${video}"></video>
+    <div class="rsshub-quote">A: One<img hidden src="${orig}"></div>
+    <div class="rsshub-quote">B: Two<video src="${video}"></video></div>`;
+  const enclosures = [photo,poster,large,video,other].map(url=>({url,type:url.endsWith('mp4')?'video/mp4':'image/jpeg'}));
+  const post = parseRichItem({rawHtml,enclosures});
+  assert.deepEqual(post.replyParents.map(p=>p.text),['First','Second']);
+  assert.equal(post.plainText,'Hello');
+  assert.deepEqual(post.media,[]);
+  const rss = parseRichItem({rawHtml,enclosures},false);
+  assert.match(rss.plainText,/A: One\s+B: Two/);
+  assert.deepEqual(rss.media,[]);
+});
+
+test('twimg originals become large photos and deduplicate, skipping avatars, emoji, pixels and duplicate zero dimensions',()=>{
+  const orig = 'https://pbs.twimg.com/media/Abc123?format=png&name=orig';
+  const large = orig.replace('orig','large');
+  const rawHtml = `<img src="https://pbs.twimg.com/profile_images/user.jpg">
+    <img src="https://abs.twimg.com/sticky/default_profile_images/default.png">
+    <img src="https://abs.twimg.com/emoji/v2/svg/123.svg">
+    <img width="1" height="1" src="https://cdn.test/pixel">
+    <img width="48" height="48" src="https://cdn.test/avatar">
+    <video width="64" height="64" src="https://cdn.test/icon.mp4"></video>
+    <video width="1280" src="${video}" width="0"></video>
+    <img width="48" height="65" src="${orig}">`;
+  assert.deepEqual(render(rawHtml).media,[{type:'photo',url:large}]);
+  const enclosures = [large,orig,'https://pbs.twimg.com/profile_images/a.jpg'].map(url=>({url,type:'image/png'}));
+  assert.deepEqual(parseRichItem({rawHtml,enclosures}).media,[{type:'photo',url:large}]);
+});
+
 test('hidden and zero-sized prefixes are discarded, media is public, unique and capped at ten', () => {
   const rawHtml = `<img hidden='true' src='https://cdn.test/prefix'><img width='0' src='${photo}'>
     <video src="${video}" height="0"></video><img src="http://localhost/test"><img src="http://10.0.0.1/pic">
@@ -305,7 +369,7 @@ test('X exclusions skip enqueue, mark seen and stay skipped when filters are re-
 test('native sample and queued deliveries share CDN albums, photo, video and media error fallback', async t => {
   const {api,one} = fixture(t,{ALLOWED_FEED_HOSTS:'rsshub.app'});
   const calls = [];
-  const first = `<img src="https://cdn.test/first.jpg">main${quote}`;
+  const first = `<img src="https://cdn.test/first.jpg">main<img src="https://cdn.test/second.jpg">${quote}`;
   const feed = xml([['album',first],['video',`clip<video src="${video}"></video>`],
     ['fetch',`unavailable<img src="${photo}">`],['photo',`picture<img src="${photo}">`]]);
   const {sent} = fakeFetch(t,()=>new Response(feed),(body,url)=>{
@@ -321,14 +385,54 @@ test('native sample and queued deliveries share CDN albums, photo, video and med
   assert.deepEqual(calls,['sendMediaGroup','sendPhoto','sendPhoto','sendMessage','sendVideo','sendMediaGroup']);
   assert.equal(sent[1].photo,photo);
   assert.equal(sent[2].caption,sent[3].text);
-  assert.deepEqual(sent[3].link_preview_options,{is_disabled:true});
+  assert.deepEqual(sent[3].link_preview_options,{is_disabled:false,prefer_large_media:true,url:'https://x.com/a/status/fetch'});
   assert.equal(sent[4].video,video);
   assert.deepEqual(sent[0],sent.at(-1));
   assert.equal(sent[0].message_thread_id,8);
   assert.match(sent[0].media[0].caption,/blockquote/);
   assert.equal(sent[0].media[0].parse_mode,'HTML');
-  assert.deepEqual(sent[0].media[1],{type:'photo',media:photo});
+  assert.deepEqual(sent[0].media[1],{type:'photo',media:'https://cdn.test/second.jpg'});
   assert.equal(JSON.parse(one('SELECT payload_json FROM deliveries ORDER BY id DESC').payload_json).plainText,'main');
+});
+
+test('recoverable Telegram media errors retry as text with a large preview of the post',async()=>{
+  const payload = render(`Hello<img src="${photo}">`);
+  const large = {is_disabled:false,prefer_large_media:true,url:link};
+  const custom = {is_disabled:false,url:'https://example.test/preview'};
+  for (const [description,changes,expected] of [
+    ['PHOTO_INVALID_DIMENSIONS',{},large],
+    ['WEBPAGE_CURL_FAILED',{},large],
+    ['IMAGE_PROCESS_FAILED',{},large],
+    ['VIDEO_CONTENT_TYPE_INVALID',{media:[{type:'video',url:video}]},large],
+    ['wrong file identifier/HTTP URL specified',{},large],
+    ['WEBPAGE_MEDIA_EMPTY',{link:'file:///invalid'},payload.preview],
+    ['WEBPAGE_MEDIA_EMPTY',{link:'https://'},payload.preview],
+    ['WEBPAGE_MEDIA_EMPTY',{link:undefined},payload.preview],
+    ['WEBPAGE_MEDIA_EMPTY',{preview:custom},custom]
+  ]) {
+    const calls = [];
+    const result = await deliverPayload('123:fake',-1,8,{...payload,...changes},async (url,opts)=>{
+      calls.push({method:url.split('/').at(-1),body:JSON.parse(opts.body)});
+      return calls.length === 1 ? Response.json({ok:false,description},{status:400}) : Response.json({ok:true});
+    });
+    assert.equal(result.ok,true,description);
+    assert.deepEqual(calls.map(c=>c.method),[changes.media?'sendVideo':'sendPhoto','sendMessage']);
+    assert.deepEqual(calls[1].body.link_preview_options,expected);
+    assert.equal(calls[1].body.text,payload.bodyHtml);
+    assert.equal(calls[1].body.message_thread_id,8);
+  }
+});
+
+test('unrelated 400s and temporary errors do not trigger a second delivery',async()=>{
+  for (const [status,description] of [[400,'chat not found'],[429,'WEBPAGE_CURL_FAILED'],[500,'IMAGE_PROCESS_FAILED']]) {
+    let attempts = 0;
+    const result = await deliverPayload('123:fake',-1,null,render(`<img src="${photo}">`),async ()=>{
+      attempts++;
+      return Response.json({ok:false,description},{status});
+    });
+    assert.equal(attempts,1);
+    assert.equal(result.status,status);
+  }
 });
 
 test('media-only reposts and quotes retain authors without repeating names or adding blank lines',()=>{
@@ -342,7 +446,7 @@ test('media-only reposts and quotes retain authors without repeating names or ad
   assert.deepEqual(quote,{authorName:'Alice',quoteUrl:link,text:'',html:''});
   for (const [body,header] of [[rt,'🔁 <b>转帖 Alice</b>'],[quoted,'💬 <a href="'+link+'">Alice</a>']]) {
     const payload = render(body);
-    assert.deepEqual(payload.media,[{type:'photo',url:photo}]);
+    assert.deepEqual(payload.media,body===rt ? [{type:'photo',url:photo}] : []);
     assert.ok(payload.bodyHtml.startsWith('<blockquote>'+header+'</blockquote>'+divider+'<i>'));
     assert.equal(payload.plainText,'');
   }

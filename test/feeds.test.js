@@ -2,14 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
-  buildItemFingerprint,
-  buildRssHubUrl,
+  identities,
   fetchFeed,
-  inferTypeFromRssUrl,
   normalizeRssBaseUrl,
   normalizeUrlForDedup,
   parseFeed,
-  simpleHash,
   validateFeedUrl
 } from '../src/feeds.js';
 
@@ -85,14 +82,6 @@ test('RSSHub URL helpers retain custom base paths and remove legacy route suffix
   assert.equal(
     normalizeRssBaseUrl('https://rss.example.com/root/youtube/user'),
     'https://rss.example.com/root'
-  );
-  assert.equal(
-    buildRssHubUrl({ RSS_BASE_URL: 'https://rss.example.com/root/' }, '/twitter/user/alice'),
-    'https://rss.example.com/root/twitter/user/alice'
-  );
-  assert.equal(
-    buildRssHubUrl('https://rss.example.com', 'youtube/user/bob'),
-    'https://rss.example.com/youtube/user/bob'
   );
 });
 
@@ -200,36 +189,16 @@ test('fetchFeed aborts requests after the configured timeout', async () => {
   );
 });
 
-test('fingerprints prefer GUID, then canonical links, then title/date', () => {
-  assert.equal(
-    buildItemFingerprint({ guid: 'same', link: 'https://example.com/one' }),
-    buildItemFingerprint({ guid: 'same', link: 'https://example.com/two' })
-  );
-  assert.notEqual(
-    buildItemFingerprint({ guid: 'one', link: 'https://example.com/post' }),
-    buildItemFingerprint({ guid: 'two', link: 'https://example.com/post' })
-  );
-  assert.equal(
-    buildItemFingerprint({ link: 'https://EXAMPLE.com/post/?b=2&utm_source=x&a=1#top' }),
-    buildItemFingerprint({ link: 'https://example.com/post?a=1&b=2' })
-  );
-  assert.equal(
-    buildItemFingerprint({ title: ' Story ', pubDate: 'Today' }),
-    buildItemFingerprint({ title: 'story', pubDate: 'today' })
-  );
-  assert.equal(buildItemFingerprint({}), '');
-});
-
-test('URL normalization, hashing and type inference are deterministic', () => {
-  assert.equal(
-    normalizeUrlForDedup('https://EXAMPLE.com/post/?z=2&utm_medium=x&a=1#fragment'),
-    'https://example.com/post?a=1&z=2'
-  );
-  assert.equal(simpleHash('same input'), simpleHash('same input'));
-  assert.notEqual(simpleHash('one'), simpleHash('two'));
-  assert.equal(inferTypeFromRssUrl('https://rsshub.app/twitter/user/name'), 'x');
-  assert.equal(inferTypeFromRssUrl('/youtube/user/name'), 'youtube');
-  assert.equal(inferTypeFromRssUrl('https://example.com/feed.xml'), 'rss');
+test('identity keys match v1 canonical links and keep GUID aliases', async () => {
+  const link = 'https://EXAMPLE.com/post/?z=2&utm_medium=x&a=1#fragment';
+  const canonical = 'https://example.com/post?a=1&z=2';
+  assert.equal(normalizeUrlForDedup(link), canonical);
+  const items = [link, canonical].map(link => ({ link, title: '', pubDate: '', guid: '' }));
+  const [a,b,c] = await identities([...items, { ...items[0], guid: 'abc' }]);
+  assert.equal(a.key, b.key);
+  assert.notEqual(a.key, c.key);
+  assert.deepEqual(c.save, ['id:abc', 'link:' + canonical, c.key]);
+  assert.match(a.key, /^sha256:[0-9a-f]{64}$/);
 });
 
 test('fetchFeed follows validated relative redirects with one timeout signal', async () => {
@@ -321,4 +290,29 @@ test('fetchFeed sanitizes non-timeout network errors', async () => {
       return true;
     }
   );
+});
+
+test('304 returns validators immediately and never touches an XML body', async () => {
+  const result = await fetchFeed('https://example.test/rss', {
+    etag: '"old"', lastModified: 'Tuesday',
+    fetchFn: async (_url, { headers }) => {
+      assert.equal(headers['If-None-Match'], '"old"');
+      assert.equal(headers['If-Modified-Since'], 'Tuesday');
+      return { status: 304, headers: new Headers({ ETag: '"new"' }),
+        get body() { throw new Error('304 body must not be accessed'); } };
+    }
+  });
+  assert.deepEqual(result, { notModified: true, status: 304, etag: '"new"', lastModified: 'Tuesday', title: '', items: [] });
+});
+
+test('default redirect budget is three requests and stream exceptions stay private', async () => {
+  let calls = 0;
+  await assert.rejects(fetchFeed('https://example.test/rss', { fetchFn: async () => {
+    calls++;
+    return new Response(null, { status: 302, headers: { location: '/next' } });
+  }}), /redirect limit/);
+  assert.equal(calls, 3);
+  const body = new ReadableStream({ start(controller) { controller.error(new Error('Feed secret=hidden')); } });
+  await assert.rejects(fetchFeed('https://example.test/rss', { fetchFn: async () => new Response(body) }),
+    { message: 'Feed response failed', status: 200 });
 });

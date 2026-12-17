@@ -33,11 +33,10 @@ jobs:
       - run: npm run check
       - name: Verify Worker bundle
         run: |
-          sed -i \
-            -e 's/TODO_REPLACE_WITH_YOUR_KV_ID/00000000000000000000000000000000/g' \
-            -e 's/TODO_REPLACE_WITH_YOUR_KV_PREVIEW_ID/00000000000000000000000000000000/g' \
-            -e 's/TODO_REPLACE_WITH_YOUR_D1_ID/00000000-0000-0000-0000-000000000000/g' \
-            wrangler.toml
+          sed -Ei '/TODO_REPLACE/ {
+            s/^((preview_)?id *= *").*"/\100000000000000000000000000000000"/
+            s/^(database_id *= *").*"/\100000000-0000-0000-0000-000000000000"/
+          }' wrangler.toml
           npx wrangler deploy --dry-run --outdir .wrangler/dry-run
 
   deploy:
@@ -45,6 +44,9 @@ jobs:
     needs: verify
     runs-on: ubuntu-latest
     name: Deploy
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -58,35 +60,37 @@ jobs:
           test -n "$CLOUDFLARE_ACCOUNT_ID"
           test -n "$TELEGRAM_BOT_TOKEN"
           test -n "$TELEGRAM_WEBHOOK_SECRET"
-          test -n "$KV_ID"
-          test -n "$D1_ID"
-          sed -i \
-            -e "s/TODO_REPLACE_WITH_YOUR_KV_ID/$KV_ID/g" \
-            -e "s/TODO_REPLACE_WITH_YOUR_KV_PREVIEW_ID/$KV_ID/g" \
-            -e "s/TODO_REPLACE_WITH_YOUR_D1_ID/$D1_ID/g" \
-            wrangler.toml
+          if [ -n "$KV_ID" ]; then
+            sed -Ei "s/^((preview_)?id *= *).*/\\1\"$KV_ID\"/" wrangler.toml
+          fi
+          if [ -n "$D1_ID" ]; then
+            sed -Ei "s/^(database_id *= *).*/\\1\"$D1_ID\"/" wrangler.toml
+          fi
+          if grep -q TODO_REPLACE wrangler.toml; then exit 1; fi
         env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_WEBHOOK_SECRET: ${{ secrets.TELEGRAM_WEBHOOK_SECRET }}
           KV_ID: ${{ secrets.KV_ID }}
           D1_ID: ${{ secrets.D1_ID }}
       - name: Apply D1 migrations
         run: npx wrangler d1 migrations apply SQL --remote
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-      - name: Deploy to Cloudflare Workers
-        uses: cloudflare/wrangler-action@9acf94ace14e7dc412b076f2c5c20b8ce93c79cd # v3
-        with:
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: deploy
-          wranglerVersion: '4.111.0'
-          secrets: |
-            TELEGRAM_BOT_TOKEN
-            TELEGRAM_WEBHOOK_SECRET
+      - name: Deploy Worker and sync secrets
+        run: |
+          npx wrangler deploy --keep-vars
+          printf '%s' "$TELEGRAM_BOT_TOKEN" | npx wrangler secret put TELEGRAM_BOT_TOKEN
+          printf '%s' "$TELEGRAM_WEBHOOK_SECRET" | npx wrangler secret put TELEGRAM_WEBHOOK_SECRET
+          for key in ADMIN_USER_IDS ADMIN_TOKEN TELEGRAM_BOT_USERNAME RSS_BASE_URL PUBLIC_BASE_URL ALLOWED_FEED_HOSTS; do
+            val="${!key:-}"
+            if [ -n "$val" ]; then
+              printf '%s' "$val" | npx wrangler secret put "$key" || echo "::warning::Skipped syncing $key as secret (may already exist as a Dashboard plaintext variable)"
+            fi
+          done
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_WEBHOOK_SECRET: ${{ secrets.TELEGRAM_WEBHOOK_SECRET }}
+          ADMIN_USER_IDS: ${{ secrets.ADMIN_USER_IDS }}
+          ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN }}
+          TELEGRAM_BOT_USERNAME: ${{ secrets.TELEGRAM_BOT_USERNAME }}
+          RSS_BASE_URL: ${{ secrets.RSS_BASE_URL }}
+          PUBLIC_BASE_URL: ${{ secrets.PUBLIC_BASE_URL }}
+          ALLOWED_FEED_HOSTS: ${{ secrets.ALLOWED_FEED_HOSTS }}

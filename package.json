@@ -5,10 +5,10 @@
   "type": "module",
   "description": "Telegram bot for RSS, X (Twitter), and YouTube monitoring",
   "scripts": {
-    "test": "node --test",
-    "check": "node --check index.js",
+    "test": "node --test test/*.test.js",
+    "check": "for file in index.js src/*.js; do node --check \"$file\" || exit 1; done",
     "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
+    "deploy": "wrangler deploy --keep-vars",
     "db:migrate:local": "wrangler d1 migrations apply SQL --local",
     "db:migrate:remote": "wrangler d1 migrations apply SQL --remote"
   },

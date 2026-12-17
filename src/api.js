@@ -1,0 +1,191 @@
+import { authorized } from './auth.js';
+import { feedOptions, fetchFeed, identities, validateFeedUrl } from './feeds.js';
+import { health, runScheduled } from './poller.js';
+import { sha256Hex } from './security.js';
+import { camel, defaultTitle, ensureV2Migrated, first, rows, run, seenStatements, statement, stats } from './storage.js';
+import { renderFeedMessage, resolveFeedDisplayName, sendTelegramMessage } from './telegram.js';
+
+export class HttpError extends Error {
+  constructor(status, message) { super(message); this.status = status; }
+}
+function check(condition, message = 'Invalid request') {
+  if (!condition) throw new HttpError(400, message);
+}
+function found(value) {
+  if (!value) throw new HttpError(404, 'Not found');
+  return value;
+}
+const trim = value => String(value ?? '').trim();
+
+async function state(db, config) {
+  const feeds = await rows(db, `SELECT f.*, (SELECT json_group_array(destination_id)
+    FROM feed_targets WHERE feed_id=f.id) destination_ids FROM feeds f ORDER BY id`);
+  return {
+    feeds: feeds.map(row => {
+      const feed = camel(row);
+      return { ...feed, enabled: !!feed.enabled, linkPreview: !!feed.linkPreview,
+        destinationIds: JSON.parse(feed.destinationIds), displayName: resolveFeedDisplayName(feed) };
+    }),
+    destinations: (await rows(db, 'SELECT * FROM destinations ORDER BY id')).map(camel),
+    stats: await stats(db),
+    meta: { rssBaseUrl: config.rssBaseUrl, hasMiniAppAuth: !!config.adminUserIds.size, hasTokenAuth: !!config.adminToken }
+  };
+}
+
+function resolveUrl(config, type, input) {
+  check(['rss','youtube','x'].includes(type), 'Invalid feed type');
+  let url = trim(input);
+  if (type !== 'rss' && !url.includes('://')) {
+    const handle = url.replace(/^@/, '');
+    check(/^[\p{L}\p{N}_-][\p{L}\p{N}_.-]{0,99}$/u.test(handle), 'Invalid handle or channel ID');
+    const route = type === 'x' ? 'twitter/user' : /^UC[\w-]+$/.test(url) ? 'youtube/channel' : 'youtube/user';
+    url = config.rssBaseUrl + '/' + route + '/' + encodeURIComponent(handle);
+  }
+  try { return validateFeedUrl(url, feedOptions(config)); }
+  catch (error) { throw new HttpError(400, error.message); }
+}
+
+async function live(config, url, db, feed) {
+  let result;
+  try {
+    result = await fetchFeed(url, feedOptions(config));
+    if (result.notModified) throw Object.assign(new Error('Unexpected HTTP 304'), { status: 304 });
+  } catch (error) {
+    if (feed) await health(db, feed, error, error.message).run();
+    throw new HttpError(502, error.message + (feed ? '' : ' · 可选择跳过首次抓取'));
+  }
+  if (feed) await health(db, feed, result).run();
+  return result;
+}
+
+function preview(url, type, result) {
+  return { url, type, discoveredTitle: result.title, itemCount: result.items.length,
+    sampleItems: result.items.slice(0, 5).map(({ title, link, pubDate }) => ({ title, link, pubDate })) };
+}
+
+async function testFeed(db, config, feed, destinationId) {
+  const result = await live(config, feed.url, db, feed);
+  if (destinationId != null) {
+    check(Number.isSafeInteger(destinationId) && result.items.length, 'Choose a destination and a non-empty feed');
+    const dest = found(await first(db, 'SELECT * FROM destinations WHERE id=?', destinationId));
+    const label = resolveFeedDisplayName({ ...feed, discoveredTitle: result.title || feed.discoveredTitle });
+    const send = await sendTelegramMessage(config.telegramBotToken, dest.chat_id, dest.thread_id,
+      renderFeedMessage(result.items[0], label), { disablePreview: !feed.linkPreview });
+    if (!send.ok) throw new HttpError(502, send.error);
+  }
+  return preview(feed.url, feed.type, result);
+}
+
+async function saveFeed(db, config, body, old) {
+  const type = body.type ?? old?.type ?? 'rss';
+  const input = old ? body.url : body.input;
+  const url = old && (input === undefined || input === old.url) ? old.url : resolveUrl(config, type, input);
+  check(['rss','x','youtube'].includes(type), 'Invalid feed type');
+  for (const key of ['enabled','linkPreview','seedLatestAsSeen','skipInitialFetch'])
+    check(body[key] === undefined || typeof body[key] === 'boolean', 'Invalid ' + key);
+  const name = trim(body.name ?? old?.name);
+  const enabled = Number(body.enabled ?? old?.enabled ?? true);
+  const linkPreview = Number(body.linkPreview ?? old?.linkPreview ?? false);
+  const key = await sha256Hex(url);
+  const batch = [];
+  const ids = body.destinationIds;
+  if (ids !== undefined) {
+    check(Array.isArray(ids) && ids.every(id => Number.isSafeInteger(id) && id > 0), 'Invalid destination IDs');
+    const { n } = await first(db, 'SELECT count(*) n FROM destinations WHERE id IN (SELECT value FROM json_each(?))',
+      JSON.stringify(ids));
+    check(n === new Set(ids).size, 'Unknown destination');
+  }
+  let warning;
+  if (old) {
+    const reset = url === old.url ? '' : `,etag='',last_modified='',discovered_title='',
+      last_status=NULL,last_polled_at=NULL,last_error=NULL`;
+    batch.push(statement(db, `UPDATE feeds SET url=?,feed_key=?,type=?,name=?,enabled=?,link_preview=?,
+      updated_at=unixepoch() ${reset} WHERE id=?`, url, key, type, name, enabled, linkPreview, old.id));
+    if (reset) batch.push(statement(db, 'DELETE FROM feed_seen_items WHERE feed_key=?', old.feedKey));
+    if (ids) batch.push(statement(db, 'DELETE FROM feed_targets WHERE feed_id=?', old.id));
+  } else {
+    const seed = body.seedLatestAsSeen !== false;
+    const initial = body.skipInitialFetch ? null : await live(config, url);
+    if (!initial) warning = seed ? '已跳过首次抓取，首次成功轮询将只记录已有文章。' : '已跳过首次抓取，首次轮询会发送已有文章。';
+    batch.push(statement(db, `INSERT INTO feeds(url,feed_key,type,name,enabled,link_preview,discovered_title,
+      etag,last_modified,last_status,last_polled_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+      url, key, type, name, enabled, linkPreview, initial?.title || '', seed && initial?.etag || '',
+      seed && initial?.lastModified || '', initial?.status ?? null, initial ? Math.floor(Date.now()/1000) : null));
+    if (seed) {
+      const aliases = initial ? (await identities(initial.items)).flatMap(i => i.save) : ['seed:next'];
+      batch.push(...seenStatements(db, key, aliases));
+    }
+  }
+  if (ids?.length) batch.push(statement(db, `INSERT INTO feed_targets(feed_id,destination_id)
+    SELECT f.id,d.id FROM feeds f,destinations d WHERE f.feed_key=? AND d.id IN (SELECT value FROM json_each(?))`,
+    key, JSON.stringify(ids)));
+  await db.batch(batch);
+  const feed = camel(found(await first(db, 'SELECT * FROM feeds WHERE feed_key=?', key)));
+  return { id: feed.id, feed, warning };
+}
+
+async function saveDestination(db, body, id) {
+  const old = id ? camel(found(await first(db, 'SELECT * FROM destinations WHERE id=?', id))) : {};
+  for (const id of [body.chatId, body.threadId])
+    check(id == null || ['string','number'].includes(typeof id), 'Invalid chat or topic ID');
+  const chat = trim(body.chatId ?? old.chatId), thread = trim(body.threadId ?? old.threadId);
+  check((/^-?[1-9]\d*$/.test(chat) && Number.isSafeInteger(+chat)) || /^@[a-z][a-z0-9_]{3,31}$/i.test(chat), 'Invalid chat ID');
+  check(!thread || (/^[1-9]\d*$/.test(thread) && Number.isSafeInteger(+thread)), 'Invalid topic ID');
+  const kind = body.kind ?? old.kind ?? (thread ? 'topic' : 'chat');
+  check(['private','group','supergroup','channel','topic','chat'].includes(kind), 'Invalid destination kind');
+  const title = trim(body.title ?? old.title) || defaultTitle(chat, thread);
+  if (id) await run(db, 'UPDATE destinations SET chat_id=?,thread_id=?,title=?,kind=?,updated_at=unixepoch() WHERE id=?',
+    chat, thread, title, kind, id);
+  else await run(db, 'INSERT INTO destinations(chat_id,thread_id,title,kind) VALUES(?,?,?,?)', chat, thread, title, kind);
+  const destination = camel(found(await first(db, 'SELECT * FROM destinations WHERE chat_id=? AND thread_id=?', chat, thread)));
+  return { id: destination.id, destination };
+}
+
+export async function api(request, url, env, config) {
+  if (!config.adminToken && !config.adminUserIds.size) throw new HttpError(503,
+    'Console auth is not configured. Set ADMIN_USER_IDS (for Telegram Mini App) and/or ADMIN_TOKEN (for browser login).');
+  if (!await authorized(request, config)) throw new HttpError(401, 'Unauthorized');
+  const db = env.SQL, method = request.method, path = url.pathname.slice(5);
+  const route = method + ' ' + path;
+  const raw = ['POST','PATCH'].includes(method) ? await request.text() : '';
+  let body = {};
+  try { if (raw) body = JSON.parse(raw); } catch { throw new HttpError(400, 'Invalid JSON'); }
+  check(body && typeof body === 'object' && !Array.isArray(body));
+  if (route === 'POST feeds/preview') {
+    const type = body.type || 'rss', url = resolveUrl(config, type, body.input);
+    return preview(url, type, await live(config, url));
+  }
+  if (route === 'POST poll') return runScheduled(env, config);
+  await ensureV2Migrated(env);
+  if (route === 'GET state') return state(db, config);
+  if (route === 'POST destinations') return saveDestination(db, body);
+  if (route === 'POST feeds') return saveFeed(db, config, body);
+
+  const match = /^(feeds|destinations|deliveries)\/([1-9]\d*)(?:\/(test|retry))?$/.exec(path);
+  const [, resource, id, action] = match || [];
+  if (resource && resource !== 'deliveries' && !action && method === 'DELETE') {
+    found(await run(db, 'DELETE FROM ' + resource + ' WHERE id=?', id));
+    return { ok: true };
+  }
+  if (resource === 'destinations' && !action && method === 'PATCH') return saveDestination(db, body, id);
+  if (resource === 'feeds') {
+    const feed = camel(found(await first(db, 'SELECT * FROM feeds WHERE id=?', id)));
+    if (!action && method === 'PATCH') return saveFeed(db, config, body, feed);
+    if (action === 'test' && method === 'POST') return testFeed(db, config, feed, body.sendSampleToDestinationId);
+  }
+  if (route === 'GET deliveries') {
+    const status = url.searchParams.get('status') || 'pending';
+    const limit = Number(url.searchParams.get('limit') ?? 50);
+    check(['pending','dead','sent'].includes(status) && Number.isSafeInteger(limit) && limit > 0);
+    const deliveries = await rows(db, `SELECT q.*,d.title target_title FROM deliveries q LEFT JOIN destinations d
+      ON q.target_chat_id=d.chat_id AND q.target_thread_id=d.thread_id WHERE q.status=? ORDER BY q.id DESC LIMIT ?`,
+      status, Math.min(100, limit));
+    return { deliveries: deliveries.map(camel) };
+  }
+  const retry = "UPDATE deliveries SET status='pending',attempts=0,next_attempt_at=unixepoch(),updated_at=unixepoch(),last_error=NULL";
+  if (resource === 'deliveries' && action === 'retry' && method === 'POST')
+    return { changes: found(await run(db, retry + " WHERE id=? AND (status='dead' OR (status='pending' AND attempts>0))", id)) };
+  if (route === 'POST deliveries/retry-dead') return { changes: await run(db, retry + " WHERE status='dead'") };
+  if (route === 'DELETE deliveries/dead') return { changes: await run(db, "DELETE FROM deliveries WHERE status='dead'") };
+  throw new HttpError(404, 'Not found');
+}

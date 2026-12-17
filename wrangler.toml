@@ -22,8 +22,9 @@ persist = true
 enabled = false
 
 [triggers]
-crons = ["*/15 * * * *"]
+crons = ["*/3 * * * *"]
 
+# Read-only v1 to v2 migration compatibility. Remove after convergence.
 [[kv_namespaces]]
 binding = "DB"
 id = "b2585c40b20a4a0a915fd3cd0f8e7f60"

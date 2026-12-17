@@ -16,7 +16,9 @@ function validEnv(overrides = {}) {
 test('loadConfig requires the security and storage bindings', () => {
   assert.throws(() => loadConfig({}), /TELEGRAM_BOT_TOKEN/);
   assert.throws(() => loadConfig(validEnv({ TELEGRAM_WEBHOOK_SECRET: '' })), /TELEGRAM_WEBHOOK_SECRET/);
-  assert.throws(() => loadConfig(validEnv({ DB: null })), /KV binding/);
+  assert.equal(loadConfig(validEnv({ DB: null })).rssBaseUrl, 'https://rsshub.app');
+  assert.throws(() => loadConfig(validEnv({ ADMIN_TOKEN: 'short' })), /16/);
+  assert.throws(() => loadConfig(validEnv({ PUBLIC_BASE_URL: 'http://example.org' })), /HTTPS/);
   assert.throws(() => loadConfig(validEnv({ SQL: null })), /D1 binding/);
 });
 
@@ -48,11 +50,11 @@ test('loadConfig validates webhook secret and parses bounded settings', () => {
 test('loadConfig uses conservative scheduler defaults', () => {
   const config = loadConfig(validEnv());
 
-  assert.equal(config.maxFeedsPerRun, 3);
-  assert.equal(config.maxTelegramSendsPerRun, 35);
+  assert.equal(config.maxFeedsPerRun, 5);
+  assert.equal(config.maxTelegramSendsPerRun, 30);
   assert.equal(config.maxDeliveryAttempts, 10);
   assert.equal(config.maxItemsPerFeed, 20);
   assert.equal(config.feedTimeoutMs, 10_000);
   assert.equal(config.maxFeedBytes, 1_048_576);
-  assert.equal(config.sentHistoryLimit, 2_000);
+  assert.equal(config.sentHistoryLimit, 500);
 });

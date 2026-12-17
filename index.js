@@ -1,171 +1,31 @@
-import { handleCallback, handleMessage } from './src/commands.js';
 import { loadConfig } from './src/config.js';
+import { webhook } from './src/bot.js';
+import { api, HttpError } from './src/api.js';
 import { runScheduled } from './src/poller.js';
-import { verifyWebhookRequest } from './src/security.js';
-import {
-  claimUpdate,
-  completeUpdate,
-  ensureLegacySubscriptionsMigrated,
-  getUpdateState,
-  releaseUpdate
-} from './src/storage.js';
+import { consoleResponse } from './src/ui.js';
 
-const DEFAULT_DEPENDENCIES = Object.freeze({
-  claimUpdate,
-  completeUpdate,
-  createUpdateLeaseToken,
-  ensureLegacySubscriptionsMigrated,
-  getUpdateState,
-  handleCallback,
-  handleMessage,
-  loadConfig,
-  releaseUpdate,
-  runScheduled,
-  verifyWebhookRequest
-});
+const json = (body, status = 200) => Response.json(body, { status, headers: {
+  'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'
+} });
 
-export function createWorkerHandlers(overrides = {}) {
-  const dependencies = { ...DEFAULT_DEPENDENCIES, ...overrides };
-
-  const workerFetch = async (request, env, ctx) => {
-    if (request?.method !== 'POST') {
-      return textResponse('Method Not Allowed', 405, { Allow: 'POST' });
-    }
-
-    let config;
-    try {
-      config = dependencies.loadConfig(env);
-    } catch {
-      logError('Worker configuration is invalid.');
-      return textResponse('Internal Server Error', 500);
-    }
-
-    if (!dependencies.verifyWebhookRequest(request, config.webhookSecret)) {
-      return textResponse('Forbidden', 403);
-    }
-
-    let update;
-    try {
-      update = await request.json();
-    } catch {
-      return textResponse('Bad Request', 400);
-    }
-
-    const updateId = normalizeUpdateId(update?.update_id);
-    if (updateId === null) {
-      return textResponse('Bad Request', 400);
-    }
-
-    let leaseToken = null;
-    let claimed = false;
-
-    try {
-      leaseToken = dependencies.createUpdateLeaseToken();
-      await dependencies.ensureLegacySubscriptionsMigrated(env);
-
-      claimed = await dependencies.claimUpdate(env, updateId, { leaseToken });
-      if (!claimed) {
-        const state = await dependencies.getUpdateState(env, updateId);
-        if (state?.status === 'completed') {
-          return textResponse('OK', 200);
-        }
-        return textResponse(
-          'Update In Progress',
-          409,
-          { 'Retry-After': '5' }
-        );
-      }
-
-      if (update?.message) {
-        await dependencies.handleMessage(update.message, env, config);
-      } else if (update?.callback_query) {
-        await dependencies.handleCallback(update.callback_query, env, config);
-      }
-
-      const completed = await dependencies.completeUpdate(env, updateId, {
-        leaseToken
-      });
-      if (!completed) {
-        throw new Error('Unable to complete webhook update lease');
-      }
-
-      return textResponse('OK', 200);
-    } catch {
-      if (claimed) {
-        try {
-          await dependencies.releaseUpdate(env, updateId, { leaseToken });
-        } catch {
-          logError('Unable to release webhook update lease.');
-        }
-      }
-      logError('Webhook processing failed.');
-      return textResponse('Internal Server Error', 500);
-    }
-  };
-
-  const workerScheduled = async (event, env, ctx) => {
-    let config;
-    try {
-      config = dependencies.loadConfig(env);
-    } catch {
-      logError('Worker configuration is invalid for scheduled execution.');
-      return;
-    }
-
-    try {
-      await dependencies.runScheduled(env, config);
-    } catch {
-      logError('Scheduled execution failed.');
-    }
-  };
-
-  return {
-    fetch: workerFetch,
-    scheduled: workerScheduled,
-    workerFetch,
-    workerScheduled
-  };
-}
-
-function createUpdateLeaseToken() {
-  if (typeof globalThis.crypto?.randomUUID !== 'function') {
-    throw new Error('Web Crypto randomUUID is required');
+export async function workerFetch(request, env) {
+  const url = new URL(request.url);
+  const path = url.pathname;
+  if (request.method === 'GET') {
+    if (path === '/' || path === '/console') return consoleResponse();
+    if (path === '/healthz') return json({ ok: true });
   }
-  return globalThis.crypto.randomUUID();
-}
-
-function normalizeUpdateId(value) {
-  if (typeof value === 'number') {
-    return Number.isSafeInteger(value) && value >= 0 ? String(value) : null;
+  try {
+    if (path.startsWith('/api/')) return json(await api(request, url, env, loadConfig(env)));
+    if (request.method === 'POST' && ['/', '/webhook'].includes(path))
+      return await webhook(request, env, loadConfig(env));
+    return new Response('Not Found', { status: 404 });
+  } catch (error) {
+    if (error instanceof HttpError) return json({ error: error.message }, error.status);
+    if (/UNIQUE constraint failed/.test(error.message)) return json({ error: 'Already exists' }, 409);
+    return json({ error: 'Internal Server Error' }, 500);
   }
-
-  if (typeof value === 'string' && /^\d+$/.test(value)) {
-    return value.replace(/^0+(?=\d)/, '');
-  }
-
-  return null;
 }
 
-function textResponse(body, status, headers = {}) {
-  return new Response(body, {
-    status,
-    headers: {
-      'Content-Type': 'text/plain; charset=utf-8',
-      ...headers
-    }
-  });
-}
-
-function logError(message) {
-  console.error(message);
-}
-
-const handlers = createWorkerHandlers();
-
-export const workerFetch = handlers.workerFetch;
-export const workerScheduled = handlers.workerScheduled;
-
-export default {
-  fetch: workerFetch,
-  scheduled: workerScheduled
-};
+export const workerScheduled = (_event, env) => runScheduled(env, loadConfig(env));
+export default { fetch: workerFetch, scheduled: workerScheduled };

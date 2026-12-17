@@ -1,495 +1,125 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { test } from 'node:test';
+import { workerFetch } from '../index.js';
+import { fixture, fakeFetch } from './support.js';
 
-import worker, {
-  createWorkerHandlers,
-  workerFetch,
-  workerScheduled
-} from '../index.js';
+test('public health, embedded console, CSP and offline demo',async()=>{
+  for (const path of ['/','/console','/console?demo=1']) {
+    const response=await workerFetch(new Request('https://worker.test'+path),{});
+    assert.equal(response.status,200);
+    assert.equal(response.headers.get('cache-control'),'no-store');
+    assert.equal(response.headers.get('x-content-type-options'),'nosniff');
+    assert.match(response.headers.get('content-type'),/text\/html/);
+    const csp=response.headers.get('content-security-policy');
+    assert.match(csp,/frame-ancestors https:\/\/web.telegram.org https:\/\/\*.telegram.org/);
+    const html=await response.text();
+    assert.match(html,/离线演示数据预览/);
+    assert.match(html,/telegram-web-app.js/);
+    assert.doesNotMatch(html,/innerHTML|document.write/);
+    const [,nonce,script]=html.match(/<script nonce="([^"]+)" type="module">([\s\S]+?)<\/script>/);
+    assert.ok(csp.includes("'nonce-"+nonce+"'"));
+    assert.doesNotThrow(()=>new Function(script));
+  }
+  assert.deepEqual(await (await workerFetch(new Request('https://worker.test/healthz'),{})).json(),{ok:true});
+});
 
-const WEBHOOK_SECRET = 'webhook_secret';
-
-function validConfig(overrides = {}) {
-  return {
-    telegramBotToken: 'telegram-token',
-    webhookSecret: WEBHOOK_SECRET,
-    ...overrides
-  };
+function setup(t,options,telegram) {
+  const data=fixture(t,options);
+  const {sent}=fakeFetch(t,undefined,telegram);
+  let next=1;
+  function post(update,path='/',secret='webhook') {
+    return workerFetch(new Request('https://worker.test'+path,{method:'POST',
+      headers:{'X-Telegram-Bot-Api-Secret-Token':secret},body:JSON.stringify(update)}),data.env);
+  }
+  const msg=(text,props={})=>post({update_id:next++,message:{chat:{id:7,type:'private'},from:{id:7},text,...props}});
+  return {...data,post,msg,sent};
 }
 
-function dependencies(overrides = {}) {
-  return {
-    loadConfig: () => validConfig(),
-    verifyWebhookRequest: () => true,
-    ensureLegacySubscriptionsMigrated: async () => {},
-    createUpdateLeaseToken: () => 'test-lease-token',
-    claimUpdate: async () => true,
-    getUpdateState: async () => ({ status: 'completed', leaseExpiresAt: 0 }),
-    completeUpdate: async () => true,
-    releaseUpdate: async () => true,
-    handleMessage: async () => {},
-    handleCallback: async () => {},
-    runScheduled: async () => {},
-    ...overrides
-  };
-}
-
-function requestWithJson(value, overrides = {}) {
-  return {
-    method: 'POST',
-    headers: new Headers(),
-    async json() {
-      return value;
-    },
-    ...overrides
-  };
-}
-
-async function withCapturedErrors(callback) {
-  const original = console.error;
-  const messages = [];
-  console.error = (...args) => {
-    messages.push(args.map(String).join(' '));
-  };
-
-  try {
-    const result = await callback();
-    return { messages, result };
-  } finally {
-    console.error = original;
+test('webhook secret, malformed updates, duplicate IDs and expired leases',async t=>{
+  const {post,sent,db,one}=setup(t);
+  const update={update_id:9,message:{chat:{id:7,type:'private'},from:{id:7},text:'/panel'}};
+  assert.equal((await post(update,'/','bad')).status,403);
+  assert.equal((await post({})).status,400);
+  db.exec("INSERT INTO processed_updates(update_id,lease_token,lease_expires_at) VALUES('9','x',unixepoch()+60)");
+  assert.equal((await post(update)).status,409);
+  db.exec('UPDATE processed_updates SET lease_expires_at=0');
+  assert.equal((await post(update,'/webhook')).status,200);
+  assert.equal((await post(update)).status,200);
+  assert.equal(sent.length,1);
+  assert.equal(one('SELECT status FROM processed_updates').status,'completed');
+});
+test('failed Telegram webhook reply releases update for redelivery',async t=>{
+  let ok=false;
+  const {post,one}=setup(t,{},()=>Response.json({ok}));
+  const update={update_id:81,message:{chat:{id:7,type:'private'},from:{id:7},text:'/menu'}};
+  assert.equal((await post(update)).status,500);
+  assert.equal(one('SELECT count(*) n FROM processed_updates').n,0);
+  ok=true;
+  assert.equal((await post(update)).status,200);
+});
+test('topic IDs, mentions, channel posts and unauthorized commands',async t=>{
+  const {msg,post,env,sent,query}=setup(t);
+  const group={chat:{id:-42,title:'Team',type:'supergroup'},message_thread_id:17};
+  await msg('/id@ExampleBot',group);
+  assert.match(sent[0].text,/Chat ID: <code>-42<\/code>\nTopic ID: <code>17<\/code>\n已自动登记/);
+  assert.equal(sent[0].message_thread_id,17);
+  env.TELEGRAM_BOT_USERNAME='@ExampleBot';
+  await msg('/id@different',group);
+  assert.equal(sent.length,1);
+  await msg('/id@examplebot',group);
+  await post({update_id:77,channel_post:{from:{id:7},chat:{id:-123,title:'Channel',type:'channel'},text:'/id'}});
+  await msg('/id',{from:{id:88}});
+  assert.doesNotMatch(sent.at(-1).text,/登记/);
+  await msg('/panel',{from:{id:88}});
+  assert.equal(sent.at(-1).text,'⛔ 无权管理此机器人。');
+  assert.deepEqual(query('SELECT chat_id,kind FROM destinations ORDER BY id'),[
+    {chat_id:'-42',kind:'topic'},{chat_id:'-123',kind:'channel'}]);
+});
+test('panel aliases, Mini App and browser buttons, group registration',async t=>{
+  const {msg,sent,env}=setup(t);
+  await msg('/menu',{chat:{id:-9,type:'group',title:'Team'}});
+  assert.match(sent[0].text,/目标簿/);
+  for (const cmd of ['/start','/panel','/menu']) {
+    await msg(cmd);
+    const reply=sent.at(-1);
+    assert.equal(reply.reply_markup.inline_keyboard[0][0].web_app.url,'https://worker.test/console');
+    assert.match(reply.text,/活跃订阅 0 个 · 目标 1 个 · 待发 0 \/ 失败 0/);
   }
-}
-
-test('default export exposes the named Worker handlers', () => {
-  assert.equal(worker.fetch, workerFetch);
-  assert.equal(worker.scheduled, workerScheduled);
+  env.ADMIN_USER_IDS='';
+  env.PUBLIC_BASE_URL='https://public.test/';
+  await msg('/panel');
+  assert.equal(sent.at(-1).reply_markup.inline_keyboard[0][0].url,'https://public.test/console');
 });
-
-test('fetch accepts POST only and does not load configuration for other methods', async () => {
-  let configLoads = 0;
-  const handlers = createWorkerHandlers(dependencies({
-    loadConfig() {
-      configLoads += 1;
-      return validConfig();
-    }
-  }));
-
-  for (const method of ['GET', 'PUT', 'DELETE', 'PATCH']) {
-    const response = await handlers.workerFetch({ method }, {});
-    assert.equal(response.status, 405);
-    assert.equal(response.headers.get('Allow'), 'POST');
+test('membership changes register groups and channels and retain user settings on removal',async t=>{
+  const {post,query,sent}=setup(t);
+  for (const [i,status] of ['administrator','member','kicked','left'].entries()) {
+    const chat=i%2?{id:-1,type:'group',title:'Group'}:{id:-2,type:'channel',title:'News'};
+    await post({update_id:i,my_chat_member:{from:{id:7},chat,new_chat_member:{status}}});
   }
-
-  assert.equal(configLoads, 0);
+  assert.deepEqual(query('SELECT title,kind FROM destinations ORDER BY id'),[
+    {title:'News',kind:'channel'},{title:'Group',kind:'group'}]);
+  assert.equal(sent.length,0);
 });
 
-test('configuration failures return a generic 500 without leaking secrets', async () => {
-  const leakedValue = 'telegram-token-must-not-leak';
-  const handlers = createWorkerHandlers(dependencies({
-    loadConfig() {
-      throw new Error(leakedValue);
-    }
-  }));
+test('strangers cannot register destinations via invites or channel posts, but /id still replies', async t => {
+  const { post, one, sent, env } = setup(t);
+  const chat = { id: -200, type: 'channel', title: 'News' };
+  const invite = { chat, from: { id: 88 }, new_chat_member: { status: 'administrator' } };
+  await post({ update_id: 1, my_chat_member: invite });
+  assert.equal(one('SELECT count(*) n FROM destinations').n, 0);
+  const channel_post = { chat, text: '/id' };
+  await post({ update_id: 2, channel_post: { ...channel_post, from: { id: 88 } } });
+  await post({ update_id: 3, channel_post });
+  assert.deepEqual(sent.map(s => s.text), Array(2).fill('Chat ID: <code>-200</code>'));
+  assert.equal(one('SELECT count(*) n FROM destinations').n, 0);
 
-  const { messages, result: response } = await withCapturedErrors(() =>
-    handlers.workerFetch(requestWithJson({ update_id: 1 }), {})
-  );
+  await post({ update_id: 4, my_chat_member: { ...invite, from: { id: 7 } } });
+  await post({ update_id: 5, channel_post });
+  assert.match(sent.at(-1).text, /已自动登记/);
+  assert.equal(one('SELECT count(*) n FROM destinations').n, 1);
 
-  assert.equal(response.status, 500);
-  assert.equal(await response.text(), 'Internal Server Error');
-  assert.doesNotMatch(messages.join('\n'), new RegExp(leakedValue));
-});
-
-test('webhook secret is verified before JSON parsing or state access', async () => {
-  const calls = [];
-  let parsed = false;
-  const handlers = createWorkerHandlers(dependencies({
-    loadConfig() {
-      calls.push('config');
-      return validConfig();
-    },
-    verifyWebhookRequest() {
-      calls.push('verify');
-      return false;
-    },
-    ensureLegacySubscriptionsMigrated: async () => {
-      calls.push('migrate');
-    },
-    claimUpdate: async () => {
-      calls.push('claim');
-      return true;
-    }
-  }));
-  const request = requestWithJson(
-    { update_id: 1 },
-    {
-      async json() {
-        parsed = true;
-        throw new Error('body must not be parsed');
-      }
-    }
-  );
-
-  const response = await handlers.workerFetch(request, {});
-
-  assert.equal(response.status, 403);
-  assert.equal(parsed, false);
-  assert.deepEqual(calls, ['config', 'verify']);
-});
-
-test('malformed JSON returns 400 without reading or writing state', async () => {
-  let stateCalls = 0;
-  const handlers = createWorkerHandlers(dependencies({
-    ensureLegacySubscriptionsMigrated: async () => {
-      stateCalls += 1;
-    },
-    claimUpdate: async () => {
-      stateCalls += 1;
-      return true;
-    }
-  }));
-
-  const response = await handlers.workerFetch(
-    requestWithJson(null, {
-      async json() {
-        throw new SyntaxError('invalid JSON');
-      }
-    }),
-    {}
-  );
-
-  assert.equal(response.status, 400);
-  assert.equal(stateCalls, 0);
-});
-
-test('invalid update_id values are rejected before state access', async () => {
-  const invalidValues = [
-    undefined,
-    null,
-    -1,
-    1.5,
-    Number.MAX_SAFE_INTEGER + 1,
-    '',
-    '-1',
-    '+1',
-    '1.0',
-    '1e3',
-    ' 1 ',
-    true,
-    {}
-  ];
-  let stateCalls = 0;
-  const handlers = createWorkerHandlers(dependencies({
-    ensureLegacySubscriptionsMigrated: async () => {
-      stateCalls += 1;
-    },
-    claimUpdate: async () => {
-      stateCalls += 1;
-      return true;
-    }
-  }));
-
-  for (const updateId of invalidValues) {
-    const response = await handlers.workerFetch(
-      requestWithJson({ update_id: updateId }),
-      {}
-    );
-    assert.equal(response.status, 400, String(updateId));
-  }
-
-  assert.equal(stateCalls, 0);
-});
-
-test('safe integer and digit-string update IDs are normalized and claimed after migration', async () => {
-  const cases = [
-    [0, '0'],
-    [Number.MAX_SAFE_INTEGER, String(Number.MAX_SAFE_INTEGER)],
-    ['00042', '42'],
-    ['900719925474099312345', '900719925474099312345']
-  ];
-
-  for (const [input, expected] of cases) {
-    const calls = [];
-    const env = { name: 'env' };
-    const handlers = createWorkerHandlers(dependencies({
-      ensureLegacySubscriptionsMigrated: async (receivedEnv) => {
-        assert.equal(receivedEnv, env);
-        calls.push('migrate');
-      },
-      claimUpdate: async (receivedEnv, updateId) => {
-        assert.equal(receivedEnv, env);
-        calls.push(['claim', updateId]);
-        return true;
-      }
-    }));
-
-    const response = await handlers.workerFetch(
-      requestWithJson({ update_id: input }),
-      env
-    );
-
-    assert.equal(response.status, 200);
-    assert.deepEqual(calls, ['migrate', ['claim', expected]]);
-  }
-});
-
-test('successful updates complete the same lease that was claimed', async () => {
-  const calls = [];
-  const env = { name: 'env' };
-  const handlers = createWorkerHandlers(dependencies({
-    createUpdateLeaseToken: () => 'lease-123',
-    ensureLegacySubscriptionsMigrated: async () => {
-      calls.push('migrate');
-    },
-    claimUpdate: async (receivedEnv, updateId, options) => {
-      calls.push(['claim', receivedEnv, updateId, options]);
-      return true;
-    },
-    handleMessage: async () => {
-      calls.push('message');
-    },
-    completeUpdate: async (receivedEnv, updateId, options) => {
-      calls.push(['complete', receivedEnv, updateId, options]);
-      return true;
-    }
-  }));
-
-  const response = await handlers.workerFetch(
-    requestWithJson({ update_id: 6, message: { text: '/start' } }),
-    env
-  );
-
-  assert.equal(response.status, 200);
-  assert.deepEqual(calls, [
-    'migrate',
-    ['claim', env, '6', { leaseToken: 'lease-123' }],
-    'message',
-    ['complete', env, '6', { leaseToken: 'lease-123' }]
-  ]);
-});
-
-test('completed duplicate updates are acknowledged without routing', async () => {
-  const calls = [];
-  const handlers = createWorkerHandlers(dependencies({
-    ensureLegacySubscriptionsMigrated: async () => {
-      calls.push('migrate');
-    },
-    claimUpdate: async () => {
-      calls.push('claim');
-      return false;
-    },
-    getUpdateState: async () => {
-      calls.push('state');
-      return { status: 'completed', leaseExpiresAt: 0 };
-    },
-    handleMessage: async () => {
-      calls.push('message');
-    },
-    handleCallback: async () => {
-      calls.push('callback');
-    }
-  }));
-
-  const response = await handlers.workerFetch(
-    requestWithJson({ update_id: 7, message: { text: '/start' } }),
-    {}
-  );
-
-  assert.equal(response.status, 200);
-  assert.deepEqual(calls, ['migrate', 'claim', 'state']);
-});
-
-test('active or concurrently released updates return retryable non-2xx responses', async () => {
-  for (const state of [
-    { status: 'processing', leaseExpiresAt: 1234 },
-    null
-  ]) {
-    const calls = [];
-    const handlers = createWorkerHandlers(dependencies({
-      claimUpdate: async () => {
-        calls.push('claim');
-        return false;
-      },
-      getUpdateState: async (_env, updateId) => {
-        calls.push(['state', updateId]);
-        return state;
-      },
-      handleMessage: async () => {
-        calls.push('message');
-      }
-    }));
-
-    const response = await handlers.workerFetch(
-      requestWithJson({
-        update_id: state ? 70 : 71,
-        message: { text: '/start' }
-      }),
-      {}
-    );
-
-    assert.equal(response.status, 409);
-    assert.equal(response.headers.get('Retry-After'), '5');
-    assert.equal(await response.text(), 'Update In Progress');
-    assert.deepEqual(calls, [
-      'claim',
-      ['state', state ? '70' : '71']
-    ]);
-  }
-});
-
-test('message and callback updates route to their matching command handlers', async () => {
-  const env = { name: 'env' };
-  const config = validConfig();
-  const message = { text: '/start' };
-  const callbackQuery = { id: 'callback' };
-  const routed = [];
-  const handlers = createWorkerHandlers(dependencies({
-    loadConfig: () => config,
-    handleMessage: async (...args) => {
-      routed.push(['message', args]);
-    },
-    handleCallback: async (...args) => {
-      routed.push(['callback', args]);
-    }
-  }));
-
-  assert.equal(
-    (
-      await handlers.workerFetch(
-        requestWithJson({ update_id: 8, message }),
-        env,
-        { waitUntil() {} }
-      )
-    ).status,
-    200
-  );
-  assert.equal(
-    (
-      await handlers.workerFetch(
-        requestWithJson({ update_id: '9', callback_query: callbackQuery }),
-        env,
-        { waitUntil() {} }
-      )
-    ).status,
-    200
-  );
-
-  assert.deepEqual(routed, [
-    ['message', [message, env, config]],
-    ['callback', [callbackQuery, env, config]]
-  ]);
-});
-
-test('unknown but valid Telegram updates are claimed and acknowledged', async () => {
-  const calls = [];
-  const handlers = createWorkerHandlers(dependencies({
-    ensureLegacySubscriptionsMigrated: async () => {
-      calls.push('migrate');
-    },
-    claimUpdate: async (_env, updateId) => {
-      calls.push(['claim', updateId]);
-      return true;
-    },
-    handleMessage: async () => {
-      calls.push('message');
-    },
-    handleCallback: async () => {
-      calls.push('callback');
-    }
-  }));
-
-  const response = await handlers.workerFetch(
-    requestWithJson({ update_id: 10, edited_message: {} }),
-    {}
-  );
-
-  assert.equal(response.status, 200);
-  assert.deepEqual(calls, ['migrate', ['claim', '10']]);
-});
-
-test('processing failures release the lease and return a sanitized 500', async () => {
-  const leakedValue = 'telegram-token-must-not-leak';
-  const env = { name: 'env' };
-  const released = [];
-  const handlers = createWorkerHandlers(dependencies({
-    loadConfig: () => validConfig({ telegramBotToken: leakedValue }),
-    createUpdateLeaseToken: () => 'lease-to-release',
-    handleMessage: async () => {
-      throw new Error(leakedValue);
-    },
-    releaseUpdate: async (...args) => {
-      released.push(args);
-      return true;
-    }
-  }));
-
-  const { messages, result: response } = await withCapturedErrors(() =>
-    handlers.workerFetch(
-      requestWithJson({ update_id: 11, message: { text: '/start' } }),
-      env
-    )
-  );
-
-  assert.equal(response.status, 500);
-  assert.equal(await response.text(), 'Internal Server Error');
-  assert.deepEqual(released, [
-    [env, '11', { leaseToken: 'lease-to-release' }]
-  ]);
-  assert.doesNotMatch(messages.join('\n'), new RegExp(leakedValue));
-});
-
-test('scheduled loads configuration and delegates to runScheduled', async () => {
-  const env = { name: 'scheduled-env' };
-  const config = validConfig();
-  const calls = [];
-  const handlers = createWorkerHandlers(dependencies({
-    loadConfig(receivedEnv) {
-      assert.equal(receivedEnv, env);
-      calls.push('config');
-      return config;
-    },
-    async runScheduled(...args) {
-      calls.push(['scheduled', args]);
-    }
-  }));
-
-  await handlers.workerScheduled({ cron: '* * * * *' }, env, {
-    waitUntil() {}
-  });
-
-  assert.deepEqual(calls, ['config', ['scheduled', [env, config]]]);
-});
-
-test('scheduled configuration and execution errors are contained and sanitized', async () => {
-  const leakedValue = 'scheduled-token-must-not-leak';
-  let scheduledCalls = 0;
-  const configFailure = createWorkerHandlers(dependencies({
-    loadConfig() {
-      throw new Error(leakedValue);
-    },
-    runScheduled: async () => {
-      scheduledCalls += 1;
-    }
-  }));
-
-  const first = await withCapturedErrors(() =>
-    configFailure.workerScheduled({}, {}, {})
-  );
-  assert.equal(first.result, undefined);
-  assert.equal(scheduledCalls, 0);
-  assert.doesNotMatch(first.messages.join('\n'), new RegExp(leakedValue));
-
-  const executionFailure = createWorkerHandlers(dependencies({
-    runScheduled: async () => {
-      scheduledCalls += 1;
-      throw new Error(leakedValue);
-    }
-  }));
-  const second = await withCapturedErrors(() =>
-    executionFailure.workerScheduled({}, {}, {})
-  );
-
-  assert.equal(second.result, undefined);
-  assert.equal(scheduledCalls, 1);
-  assert.doesNotMatch(second.messages.join('\n'), new RegExp(leakedValue));
+  env.ADMIN_USER_IDS = '';
+  await post({ update_id: 6, channel_post: { ...channel_post, chat: { ...chat, id: -201 } } });
+  await post({ update_id: 7, my_chat_member: { ...invite, chat: { ...chat, id: -202, type: 'group' } } });
+  assert.equal(one('SELECT count(*) n FROM destinations').n, 3);
 });

@@ -3,9 +3,6 @@ import assert from 'node:assert/strict';
 
 import {
   canManageChat,
-  canManageTargetChat,
-  canUseForwardSession,
-  isManagementCommand,
   parseCommand,
   verifyWebhookRequest
 } from '../src/security.js';
@@ -30,12 +27,10 @@ test('parseCommand matches exact command tokens and bot mentions', () => {
     mentionedBot: null
   });
   assert.equal(parseCommand('/add@otherbot rss x', 'mybot'), null);
-  assert.equal(parseCommand('/add@mybot rss x', ''), null);
+  assert.equal(parseCommand('/add@mybot rss x', '')?.name, 'add');
   assert.equal(parseCommand('/add@mybot rss x', 'mybot')?.name, 'add');
   assert.equal(parseCommand('/add-extra rss x', 'mybot'), null);
   assert.equal(parseCommand('hello'), null);
-  assert.equal(isManagementCommand('set_forward'), true);
-  assert.equal(isManagementCommand('list'), false);
 });
 
 test('canManageChat uses an explicit allowlist when configured', async () => {
@@ -62,91 +57,4 @@ test('canManageChat allows private chats and Telegram administrators', async () 
     config: { adminUserIds: new Set() },
     getChatMemberFn: async () => ({ status: 'administrator' })
   }), true);
-});
-
-test('canManageTargetChat requires target ownership without a global allowlist', async () => {
-  const message = {
-    from: { id: 10 },
-    chat: { id: -100, type: 'supergroup' }
-  };
-  let lookups = 0;
-  const administratorLookup = async (chatId, userId) => {
-    lookups += 1;
-    assert.equal(String(chatId), '-200');
-    assert.equal(String(userId), '10');
-    return { status: 'administrator' };
-  };
-
-  assert.equal(await canManageTargetChat({
-    message,
-    targetChatId: -100,
-    config: { adminUserIds: new Set() },
-    getChatMemberFn: administratorLookup
-  }), true);
-  assert.equal(await canManageTargetChat({
-    message,
-    targetChatId: 10,
-    config: { adminUserIds: new Set() },
-    getChatMemberFn: administratorLookup
-  }), true);
-  assert.equal(lookups, 0);
-
-  assert.equal(await canManageTargetChat({
-    message,
-    targetChatId: -200,
-    config: { adminUserIds: new Set() },
-    getChatMemberFn: administratorLookup
-  }), true);
-  assert.equal(lookups, 1);
-  assert.equal(await canManageTargetChat({
-    message,
-    targetChatId: -200,
-    config: { adminUserIds: new Set() },
-    getChatMemberFn: async () => ({ status: 'member' })
-  }), false);
-  assert.equal(await canManageTargetChat({
-    message,
-    targetChatId: -200,
-    config: { adminUserIds: new Set() }
-  }), false);
-
-  const originalConsoleError = console.error;
-  console.error = () => {};
-  try {
-    assert.equal(await canManageTargetChat({
-      message,
-      targetChatId: -200,
-      config: { adminUserIds: new Set() },
-      getChatMemberFn: async () => {
-        throw new Error('sensitive request detail');
-      }
-    }), false);
-  } finally {
-    console.error = originalConsoleError;
-  }
-
-  assert.equal(await canManageTargetChat({
-    message,
-    targetChatId: -200,
-    config: { adminUserIds: new Set(['10']) },
-    getChatMemberFn: async () => {
-      throw new Error('must not query Telegram');
-    }
-  }), true);
-  assert.equal(await canManageTargetChat({
-    message,
-    targetChatId: -200,
-    config: { adminUserIds: new Set(['11']) },
-    getChatMemberFn: async () => ({ status: 'administrator' })
-  }), false);
-});
-
-test('forward sessions are bound to chat, thread and initiating user', () => {
-  const callback = {
-    from: { id: 7 },
-    message: { chat: { id: -100 }, message_thread_id: 9 }
-  };
-  const session = { sourceChatId: -100, sourceThreadId: 9, initiatorUserId: 7 };
-  assert.equal(canUseForwardSession(callback, session), true);
-  assert.equal(canUseForwardSession({ ...callback, from: { id: 8 } }, session), false);
 });

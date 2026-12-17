@@ -1,6 +1,6 @@
 import { DomUtils as dom, parseDocument } from 'htmlparser2';
 import { validateFeedUrl } from './feeds.js';
-import { escapeHtml, renderFeedMessage } from './telegram.js';
+import { defang, escapeHtml, renderFeedMessage } from './telegram.js';
 
 const count = text => [...text].length;
 const clip = (text, n) => [...text].slice(0, n).join('').trimEnd();
@@ -8,8 +8,8 @@ const href = url => url?.length <= 2048 && /^https?:\/\//i.test(url) && URL.canP
 const anchor = (url, label) => href(url) ? `<a href="${escapeHtml(url)}">${label}</a>` : label;
 
 export function normalizeForDedup(text) {
-  return text.replace(/https?:\/\/\S+/gi, '').replace(/^(?:\s*@\w+\s+)+/u, '')
-    .replace(/[\s\p{P}\p{S}]+/gu, '').toLowerCase();
+  return text.replace(/https?:\/\/\S+/gi, '').replace(/^(?:\s*@\u2060?\w+\s+)+/u, '')
+    .replace(/[\s\p{P}\p{S}\p{Cf}]+/gu, '').toLowerCase();
 }
 
 export function computeTextSimilarity(a, b) {
@@ -35,36 +35,56 @@ const tags = { bold:'b', italic:'i', underline:'u', strikethrough:'s', code:'cod
   spoiler:'tg-spoiler', blockquote:'blockquote', expandable_blockquote:'blockquote expandable' };
 
 // JS string indices and Telegram entity offsets are both UTF-16 code units.
-export function entitiesToHtml(text, entities = [], start = 0) {
+export function entitiesToHtml(text, entities = [], start = 0, x = false, stop = text.length) {
   const stack = [];
+  // Match before clipping or splitting on entity boundaries so a partial handle never links.
+  // Only bare handles are captured. Linked labels also defang emails and /@ paths.
+  const mentions = text.matchAll(/(?<![A-Za-z0-9_.+\/-])@([A-Za-z0-9_]+)|@(?=[A-Za-z0-9_])/g);
+  let match = mentions.next().value;
   let html = '', cursor = start;
   function advance(end) {
+    const literal = stack.some(e => e.type === 'code' || e.type === 'pre');
+    const linked = stack.some(e => e.type === 'text_link');
+    while (match && match.index < end) {
+      const { index, 1: handle = '' } = match;
+      match = mentions.next().value;
+      if (literal || index < cursor || (!linked && !handle)) continue;
+      html += escapeHtml(text.slice(cursor, index));
+      cursor = index + 1;
+      const after = cursor + handle.length;
+      if (x && !linked && handle.length <= 15 && after <= end &&
+          !/^\/[\w.-]/.test(text.slice(after, after + 2))) {
+        html += anchor('https://x.com/' + handle, '@\u2060' + handle);
+        cursor = after;
+      } else html += '@\u2060';
+    }
     html += escapeHtml(text.slice(cursor, end));
     cursor = end;
   }
   function closeUntil(position) {
     while (stack.length && stack.at(-1).end <= position) {
-      const top = stack.pop();
-      advance(top.end);
-      html += top.close;
+      advance(stack.at(-1).end);
+      html += stack.pop().close;
     }
   }
   for (const { type, offset, length, url } of [...entities].sort((a,b) => a.offset-b.offset || b.length-a.length)) {
+    if (offset >= stop) break;
     const tag = type === 'text_link' && href(url) ? 'a href="' + escapeHtml(url) + '"' : tags[type];
     const end = offset + length;
     if (typeof tag !== 'string' || end <= start || end > text.length || length <= 0) continue;
     closeUntil(offset);
-    if (stack.length && end > stack.at(-1).end) continue;
+    if (stack.length && Math.min(end, stop) > stack.at(-1).end) continue;
     advance(Math.max(start, offset));
     html += '<' + tag + '>';
-    stack.push({ end, close: '</' + tag.split(' ')[0] + '>' });
+    stack.push({ type, end: Math.min(end, stop), close: '</' + tag.split(' ')[0] + '>' });
   }
-  closeUntil(text.length);
-  return html + escapeHtml(text.slice(cursor));
+  closeUntil(stop);
+  advance(stop);
+  return html;
 }
 
 const formats = { b:'bold', strong:'bold', em:'italic', i:'italic', a:'text_link', code:'code', pre:'pre' };
-function content(root) {
+function content(root, x = true) {
   let text = '';
   const entities = [];
   function visit(node, depth, literal) {
@@ -88,8 +108,16 @@ function content(root) {
   }
   visit(root, 0, false);
   const raw = text.trimStart(), lead = text.length - raw.length;
-  return { raw, text: raw.trimEnd(), html(skip = 0) {
-    return entitiesToHtml(text, entities, lead + skip).trim();
+  const code = entities.find(e => e.type === 'code' || e.type === 'pre');
+  return { raw, text: raw.trimEnd(), header(pattern, value = raw) {
+    const match = pattern.exec(value);
+    return match && code && code.offset < lead + match[0].length ? null : match;
+  }, linkAt(index) {
+    return href(entities.find(e => e.type === 'text_link' && e.offset === lead + index)?.url);
+  }, html(skip = 0, length = raw.length, fallback = false) {
+    const keep = fallback ? entities.filter(e => ['code','pre','text_link'].includes(e.type)) : entities;
+    const start = lead + skip;
+    return entitiesToHtml(text, keep, start, x && !fallback, Math.min(text.length, start + length)).trim();
   } };
 }
 
@@ -127,17 +155,22 @@ function mediaList(root, quote, enclosures = []) {
   return [...media.values()];
 }
 
-const repost = /^(?:RT\s+|🔁\s*)(?:([^:\n]+?)\s*[:\n]\s*)?/i;
+const repost = /^(?:RT\s+|🔁\s*)(?:([^:\n]+?)\s*[:\n]\s*)?/id;
 const reply = /^(?:Re\s+|↩️?\s*)/i;
 export function parseRichItem(item, x = true) {
   const root = parseDocument(item.rawHtml || '');
   const context = x && extract(root, 'rsshub-reply-context'), quoted = x && extract(root, 'rsshub-quote');
   const replyParents = context ? dom.findAll(n => n.name === 'blockquote', context.children).map(block => {
-    const author = find(block, 'a'), authorName = author && content(author).text;
+    const first = dom.findOne(n => ['a','p','code','pre'].includes(n.name), block.children);
+    const author = first?.name === 'a' && dom.textContent(block).trimStart().startsWith(dom.textContent(first)) ? first : null;
+    const authorName = author && content(author).text;
     if (author) dom.removeElement(author);
-    const paragraphs = dom.findAll(n => n.name === 'p', block.children).map(n => content(n).text).filter(Boolean);
-    const text = (paragraphs.join('\n') || content(block).text).replace(/^:\s*/, '');
-    return { authorName, authorUrl: href(author?.attribs.href), text };
+    const paragraphs = dom.findAll(n => n.name === 'p', block.children).map(n => content(n)).filter(p => p.text);
+    if (!paragraphs.length) paragraphs.push(content(block));
+    const skip = paragraphs[0].header(/^:\s*/)?.[0].length || 0;
+    const text = paragraphs.map(p => p.text).join('\n').slice(skip);
+    const html = paragraphs.map((p, i) => p.html(i ? 0 : skip)).join('\n');
+    return { authorName, authorUrl: href(author?.attribs.href), text, html };
   }) : [];
   const media = mediaList(root, quoted, item.enclosures);
   let quote;
@@ -145,36 +178,43 @@ export function parseRichItem(item, x = true) {
     const small = dom.findOne(n => n.name === 'small' && /^Link\s*:/i.test(dom.textContent(n).trim()), quoted.children);
     const quoteUrl = small && href(find(small, 'a')?.attribs.href);
     if (small) dom.removeElement(small);
-    const body = content(quoted), header = /^([^:\n]{1,100}):(?:\s+|$)/.exec(body.text);
+    const body = content(quoted), header = body.header(/^([^:\n]{1,100}):(?:\s+|$)/);
     const skip = header?.[0].length || 0;
-    quote = { quoteUrl, authorName: header?.[1], text: body.text.slice(skip), html: body.html(skip) };
+    quote = { quoteUrl: quoteUrl || (header && body.linkAt(0)), authorName: header?.[1],
+      text: body.text.slice(skip), html: body.html(skip) };
   }
-  const main = content(root);
+  const main = content(root, x);
   const title = dom.textContent(parseDocument((item.title || '').replaceAll('<', '&lt;'))).trim();
   const text = main.raw || (x && (media.length || quote) ? '' : title);
-  const rt = x && (repost.exec(text) || repost.exec(title));
-  const postKind = rt ? 'repost' : x && (replyParents.length || reply.test(text) || reply.test(title)) ? 'reply'
+  const rt = x ? main.header(repost, text) : null;
+  const repostHeader = rt || (x && repost.exec(title));
+  const replyHeader = x && !repostHeader ? main.header(reply, text) : null;
+  const postKind = repostHeader ? 'repost' : x && (replyParents.length || replyHeader || reply.test(title)) ? 'reply'
     : quote ? 'quote' : 'original';
-  const skip = x ? (rt ? repost : reply).exec(text)?.[0].length || 0 : 0;
+  const skip = (rt || replyHeader)?.[0].length || 0;
   const plainText = text.slice(skip).trim();
-  return { title, postKind, repostAuthor: rt?.[1], replyParents, quote, media, plainText,
-    bodyHtml: main.text ? main.html(skip) : escapeHtml(plainText) };
+  const repostUrl = rt?.[1] ? main.linkAt(rt.indices[1][0]) : '';
+  const renderBody = (length = plainText.length, fallback = false) => main.text
+    ? main.html(skip, length, fallback) : entitiesToHtml(plainText, [], 0, x && !fallback, length);
+  return { title, postKind, repostAuthor: repostHeader?.[1], repostUrl, replyParents, quote, media, plainText,
+    renderBody, get bodyHtml() { return renderBody(); } };
 }
 
 const block = (header, html, expand) =>
   `<blockquote${expand ? ' expandable' : ''}>${html ? header + '\n' + html : header}</blockquote>`;
+const authorHtml = (url, name) => url ? anchor(url, escapeHtml(defang(name))) : entitiesToHtml(name, [], 0, true);
 function inlineBody(post, feed) {
-  const { postKind, bodyHtml, repostAuthor, replyParents, quote } = post;
+  const { postKind, bodyHtml, repostAuthor, repostUrl, replyParents, quote } = post;
   const lines = [];
   if (postKind === 'reply' && (feed.xReplyContext ?? feed.xIncludeReplyContext ?? true)) {
-    for (const { authorName, authorUrl, text } of replyParents) {
-      const parent = anchor(authorUrl, escapeHtml(authorName || '原帖'));
-      lines.push(block('↩ <b>回复 ' + parent + '</b>', escapeHtml(text), count(text) > 160));
+    for (const { authorName, authorUrl, text, html } of replyParents) {
+      const parent = authorHtml(authorUrl, authorName || '原帖');
+      lines.push(block('↩ <b>回复 ' + parent + '</b>', html, count(text) > 160));
     }
   }
-  if (postKind === 'repost') lines.push(block('🔁 <b>转帖 ' + escapeHtml(repostAuthor || '') + '</b>', bodyHtml));
+  if (postKind === 'repost') lines.push(block('🔁 <b>转帖 ' + authorHtml(repostUrl, repostAuthor || '') + '</b>', bodyHtml));
   else if (bodyHtml) lines.push(bodyHtml);
-  if (quote) lines.push(block('💬 ' + anchor(quote.quoteUrl, escapeHtml(quote.authorName || '引帖')),
+  if (quote) lines.push(block('💬 ' + authorHtml(quote.quoteUrl, quote.authorName || '引帖'),
     quote.html, count(quote.text) > 200));
   return lines.join('\n');
 }
@@ -183,11 +223,13 @@ export function appendFooter(body, footer) {
   return body ? body + '\n┈┈┈┈┈┈┈┈┈┈\n' + footer : footer;
 }
 
-export function renderPayload(item, feed, sourceLabel) {
-  const x = feed.type === 'x', link = href(item.link);
+export function renderPayload(item, feed, sourceLabel = '') {
+  const link = href(item.link);
+  const x = feed.type === 'x' || /^https?:\/\/(?:www\.)?(?:x|twitter)\.com\//i.test(link);
   const post = parseRichItem(item, x), { plainText, postKind, media } = post;
   const include = { quote: feed.xIncludeQuotes, repost: feed.xIncludeReposts, reply: feed.xIncludeReplies };
-  if (x && include[postKind] != null && !include[postKind]) return null;
+  if (feed.type === 'x' && include[postKind] != null && !include[postKind]) return null;
+  sourceLabel = defang(sourceLabel);
   const payload = { sourceType: feed.type, sourceLabel, link, plainText, media: [] };
   if (feed.renderMode !== 'native') return { ...payload, bodyHtml: renderFeedMessage(item, sourceLabel),
     preview: { is_disabled: !feed.linkPreview } };
@@ -197,13 +239,13 @@ export function renderPayload(item, feed, sourceLabel) {
   const limit = feed.inlineCharLimit ?? 280;
   const large = { is_disabled: false, prefer_large_media: true, ...(link && { url: link }) };
   if (count(plainText) > limit) {
-    const title = !x && post.title && !plainText.startsWith(post.title) ? '<b>' + escapeHtml(clip(post.title, 500)) + '</b>\n\n' : '';
-    const excerpt = title + escapeHtml(clip(plainText, limit)) + '…';
+    const title = !x && post.title && !plainText.startsWith(post.title) ? '<b>' + entitiesToHtml(clip(post.title, 500)) + '</b>\n\n' : '';
+    const excerpt = title + post.renderBody(clip(plainText, limit).length) + '…';
     return { ...payload, bodyHtml: appendFooter(excerpt, footer), preview: large };
   }
   let bodyHtml = appendFooter(inlineBody(post, feed), footer);
   const length = count(dom.textContent(parseDocument(bodyHtml)));
-  if (length > 4096) bodyHtml = appendFooter(escapeHtml(plainText), footer);
+  if (length > 4096) bodyHtml = appendFooter(post.renderBody(plainText.length, true), footer);
   if (media.length && (length > 950 || bodyHtml.length > 1024))
     return { ...payload, bodyHtml, preview: { ...large, url: media[0].url } };
   return { ...payload, bodyHtml, media, preview: { is_disabled: true } };

@@ -9,6 +9,14 @@ test('compact Telegram HTML escapes fields, validates href and normalizes dates'
   assert.equal(renderFeedMessage({ link:'https://test.org' },'Source'),'<b>📌 Source</b>\n<a href="https://test.org">https://test.org</a>');
 });
 
+test('cards defang source and title mentions once and preserve the original href',()=>{
+  const link = 'https://site.test/@handle';
+  assert.equal(renderFeedMessage({link,title:'@handle & @\u2060other'},'X @inkks1996'),
+    '<b>📌 X @\u2060inkks1996</b>\n<a href="'+link+'">@\u2060handle &amp; @\u2060other</a>');
+  assert.equal(renderFeedMessage({title:'@author'},'YouTube @channel'),
+    '<b>📌 YouTube @\u2060channel</b>\n@\u2060author');
+});
+
 test('source labels use custom name, discovered title, route or safe host and path', () => {
   const url = 'https://user:password@site.test/blog/rss?token=secret';
   assert.equal(resolveFeedDisplayName({url}),'site.test/blog');

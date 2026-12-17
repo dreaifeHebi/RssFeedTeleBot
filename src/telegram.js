@@ -15,11 +15,13 @@ export function resolveFeedDisplayName(feed) {
   return [url.hostname, ...parts.slice(0, 1)].join('/');
 }
 
+export const defang = text => text.replace(/@(?=\w)/g, '@\u2060');
+
 export function renderFeedMessage(item, sourceLabel) {
   const link = String(item.link || '').trim();
   const valid = link.length <= 2048 && /^https?:\/\//i.test(link) && URL.canParse(link);
-  const title = escapeHtml((item.title?.trim() || (valid && link) || '无标题').slice(0, 3600));
-  const lines = ['<b>📌 ' + escapeHtml(sourceLabel.slice(0, 320)) + '</b>',
+  const title = escapeHtml(defang(item.title?.trim() || (valid && link) || '无标题').slice(0, 3600));
+  const lines = ['<b>📌 ' + escapeHtml(defang(sourceLabel).slice(0, 320)) + '</b>',
     valid ? '<a href="' + escapeHtml(link) + '">' + title + '</a>' : title];
   const date = Date.parse(item.pubDate);
   if (Number.isFinite(date)) lines.push('<i>' + new Date(date).toISOString().slice(0,16).replace('T',' ') + ' UTC</i>');

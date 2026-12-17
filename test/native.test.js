@@ -16,7 +16,7 @@ const quote = `<hr/><div class="other rsshub-quote"><div><a href="https://x.com/
 const repost = 'RT&ensp;<a href="https://x.com/b">Bob</a>:&ensp;Reposted <b>story</b>';
 const reply = `<div class="rsshub-reply-context"><div><blockquote><a href="https://x.com/p">Pat</a>
   <p>Question &amp; answer?</p></blockquote></div><blockquote><a href="https://x.com/q">Q</a><p>${'字'.repeat(161)}</p></blockquote></div>Re Great news`;
-const render = (rawHtml, opts={}, title='Synthetic title') => renderPayload({ rawHtml, link, title },
+const render = (rawHtml, opts={}, title='Synthetic title') => renderPayload({ rawHtml, link:opts.type==='rss'?'https://site.test/post':link, title },
   {type:'x',renderMode:'native',xReplyContext:true,...opts},'Daily & Tech');
 
 test('0004 preserves preexisting v2 cards and queued messages and constrains settings', t => {
@@ -142,7 +142,8 @@ test('native quotes, reposts and parent replies separate headers, strip boilerpl
   for (const prefix of [repost,'🔁 Bob<br>Reposted <b>story</b>','RT Bob:\nReposted <b>story</b>']) {
     const post = render(prefix);
     assert.equal(post.plainText,'Reposted story');
-    assert.match(post.bodyHtml,/^<blockquote>🔁 <b>转帖 Bob<\/b>\nReposted <b>story<\/b><\/blockquote>\n┈{10}\n<i>来自 X 转帖同步/);
+    const author = prefix===repost ? '<a href="https://x.com/b">Bob</a>' : 'Bob';
+    assert.ok(post.bodyHtml.startsWith('<blockquote>🔁 <b>转帖 '+author+'</b>\nReposted <b>story</b></blockquote>'+divider+'<i>来自 X 转帖同步'));
   }
   const answer = render(reply);
   assert.equal(answer.plainText,'Great news');
@@ -151,6 +152,98 @@ test('native quotes, reposts and parent replies separate headers, strip boilerpl
   assert.doesNotMatch(render(reply,{xReplyContext:false}).bodyHtml,/blockquote|Question/);
   assert.deepEqual(render('↩️ Hi').preview,{is_disabled:true});
   assert.match(render('<pre>&lt;test&gt;</pre><code>&#39;</code>').bodyHtml,/<pre>&lt;test&gt;<\/pre>\n<code>&#39;<\/code>/);
+});
+
+const profile = name => '<a href="https://x.com/'+name+'">@\u2060'+name+'</a>';
+const handles = '@Hebi8Spine and <a href="https://x.com/simonw">@simonw</a>';
+const linked = profile('Hebi8Spine')+' and '+profile('simonw');
+
+test('X renders bare and RSSHub-linked handles upright across posts, quotes, reposts and replies',()=>{
+  assert.equal(render(handles).bodyHtml,linked+divider+footer);
+  assert.equal(render('<em>@Hebi8Spine</em>').bodyHtml,'<i>'+profile('Hebi8Spine')+'</i>'+divider+footer);
+  assert.equal(render('',{},'@Hebi8Spine').bodyHtml,profile('Hebi8Spine')+divider+footer);
+  const quoted = '<div class="rsshub-quote">@alice: '+handles+'</div>';
+  assert.equal(render(quoted).bodyHtml,'<blockquote>💬 '+profile('alice')+'\n'+linked+'</blockquote>'+divider+footer);
+  const rt = 'RT&ensp;<a href="https://x.com/bob">@Bob</a>:&ensp;'+handles;
+  assert.equal(parseRichItem({rawHtml:rt}).repostUrl,'https://x.com/bob');
+  assert.equal(render(rt).bodyHtml.split(divider)[0],
+    '<blockquote>🔁 <b>转帖 <a href="https://x.com/bob">@\u2060Bob</a></b>\n'+linked+'</blockquote>');
+  assert.ok(render('RT @Bob: '+handles).bodyHtml.startsWith('<blockquote>🔁 <b>转帖 '+profile('Bob')+'</b>\n'+linked));
+  const parents = '<div class="rsshub-reply-context"><blockquote><a href="https://x.com/p">@Pat</a>'+
+    '<p><b>Read</b> '+handles+'</p><p><code>@code</code></p></blockquote>'+
+    '<blockquote><a href="https://x.com/q">Q</a>: '+handles+'</blockquote></div>';
+  assert.equal(render(parents+'Re '+handles).bodyHtml.split(divider)[0],
+    '<blockquote>↩ <b>回复 <a href="https://x.com/p">@\u2060Pat</a></b>\n<b>Read</b> '+linked+'\n<code>@code</code></blockquote>\n'+
+    '<blockquote>↩ <b>回复 <a href="https://x.com/q">Q</a></b>\n'+linked+'</blockquote>\n'+linked);
+});
+
+test('reply body links and literal code are not consumed as author headers',()=>{
+  const parents = '<div class="rsshub-reply-context"><blockquote>'+handles+'</blockquote>'+
+    '<blockquote><p>'+handles+'</p></blockquote></div>';
+  const parent = '<blockquote>↩ <b>回复 原帖</b>\n'+linked+'</blockquote>\n';
+  assert.equal(render(parents+'Re okay').bodyHtml.split(divider)[0],parent+parent+'okay');
+  for (const literal of ['<code>RT @example: demo</code>','<pre>Re @example</pre>'])
+    assert.equal(render(literal).bodyHtml,literal+divider+footer);
+  const code = '<code>@example: demo</code>';
+  assert.equal(render('<div class="rsshub-quote">'+code+'</div>').bodyHtml,
+    '<blockquote>💬 引帖\n'+code+'</blockquote>'+divider+footer);
+});
+
+test('handles next to CJK text render while plain emails and /@ URLs stay intact',()=>{
+  const url = 'https://youtube.com/@figma';
+  const plain = 'a+b@example.com '+url;
+  const rawHtml = '跟@Hebi8Spine聊了 𠀀@abc '+plain;
+  assert.equal(render(rawHtml).bodyHtml,'跟'+profile('Hebi8Spine')+'聊了 𠀀'+profile('abc')+' '+plain+divider+footer);
+  assert.equal(parseRichItem({rawHtml},false).bodyHtml,'跟@\u2060Hebi8Spine聊了 𠀀@\u2060abc '+plain);
+  assert.equal(render('<a href="'+url+'">'+plain+'</a>').bodyHtml,
+    '<a href="'+url+'">a+b@\u2060example.com https://youtube.com/@\u2060figma</a>'+divider+footer);
+});
+
+test('X preserves emails, literal code and link destinations and defangs packages and long handles',()=>{
+  const literals = 'hi@example.com a.b@c <code>@openai/codex</code>\n<pre>@types/node</pre>\n';
+  const names = '@cloudflare/workers-types @some_long_tg_username @1234567890123456';
+  const explicit = '<a href="https://example.test/@dev?x=1&amp;y=2">visit <b>@dev</b></a>';
+  const result = render(literals.trimEnd()+names+' '+explicit+' @123456789012345! @a');
+  assert.equal(result.bodyHtml,literals+names.replaceAll('@','@\u2060')+' '+explicit.replace('>@dev','>@\u2060dev')+
+    ' '+profile('123456789012345')+'! '+profile('a')+divider+footer);
+  assert.doesNotMatch(result.plainText,/\u2060/);
+});
+
+test('X excerpts preserve complete handles, links and code, and fallback defangs plain text',()=>{
+  const prefix = '😀 '+handles+' <code>@openai/codex</code> <a href="https://github.com/dev">@dev</a> ';
+  const expected = '😀 '+linked+' <code>@openai/codex</code> <a href="https://github.com/dev">@\u2060dev</a> ';
+  const plain = parseRichItem({rawHtml:prefix}).plainText;
+  const more = '@cloudflare/workers-types '+'x'.repeat(100);
+  const excerpt = n => render(prefix+more,{inlineCharLimit:[...plain].length+1+n}).bodyHtml;
+  assert.equal(excerpt(11),expected+'@\u2060cloudflare…'+divider+footer);
+  assert.equal(excerpt(6),expected+'@\u2060cloud…'+divider+footer);
+  const huge = quote.replace('quoted','字'.repeat(4100));
+  assert.equal(render('<b>@someone</b> <code>@code</code>'+huge).bodyHtml,'@\u2060someone <code>@code</code>'+divider+footer);
+});
+
+test('X links in RSS enable rich parsing without applying X-only exclusions',()=>{
+  const feed = {type:'rss',renderMode:'native',xIncludeQuotes:false,xIncludeReplies:false,xIncludeReposts:false};
+  for (const link of ['https://x.com/a/status/1','http://www.Twitter.com/a/status/1']) {
+    for (const rawHtml of [handles+quote,reply+' '+handles,'RT Bob: '+handles]) {
+      const {bodyHtml} = renderPayload({link,rawHtml},feed,'RSS');
+      assert.ok(bodyHtml.includes('<blockquote>'));
+      assert.ok(bodyHtml.includes(linked));
+    }
+  }
+});
+
+test('ordinary RSS and YouTube defang mentions in bodies, titles and footers without changing explicit links',()=>{
+  const link = 'https://x.com.example.test/story';
+  const rawHtml = '@author <a href="https://github.com/author">@author</a> hi@example.com';
+  const expected = '@\u2060author <a href="https://github.com/author">@\u2060author</a> hi@example.com';
+  for (const type of ['rss','youtube']) {
+    const feed = {type,renderMode:'native',inlineCharLimit:80};
+    const post = renderPayload({rawHtml,link},feed,'@vercel');
+    assert.equal(post.sourceLabel,'@\u2060vercel');
+    assert.equal(post.bodyHtml,expected+divider+'<i>来自 @\u2060vercel 自动同步 · <a href="'+link+'">查看原文 ↗</a></i>');
+    const long = renderPayload({rawHtml:rawHtml+'x'.repeat(90),title:'News @author',link},feed,'@vercel');
+    assert.ok(long.bodyHtml.startsWith('<b>News @\u2060author</b>\n\n'+expected));
+  }
 });
 
 test('hidden and zero-sized prefixes are discarded, media is public, unique and capped at ten', () => {

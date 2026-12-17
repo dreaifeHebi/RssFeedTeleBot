@@ -62,6 +62,15 @@ test('normalization and character bigrams use exact short matches and a containm
   assert.equal(computeTextSimilarity('𠀀𠀁𠀂𠀃𠀄','𠀀𠀁𠀂𠀃𠀄𠀅'),0);
 });
 
+test('joiners in leading and inline mentions do not affect deduplication',()=>{
+  const original = ' @author @bob Hello @friend and team!';
+  const safe = original.replaceAll('@','@\u2060');
+  assert.equal(normalizeForDedup(safe),'hellofriendandteam');
+  assert.equal(normalizeForDedup('Hel\u200blo\u2060!'),'hello');
+  assert.equal(computeTextSimilarity(original,safe),100);
+  assert.equal(computeTextSimilarity(safe,'Hello @friend and others'),computeTextSimilarity(original,'Hello @friend and others'));
+});
+
 test('UTF-16 Telegram entities preserve nested formatting, escape markup and reject unsafe hrefs',()=>{
   const formatted = entitiesToHtml('🚀 A&B <x>',[
     {type:'italic',offset:3,length:1},{type:'bold',offset:3,length:3},
@@ -291,13 +300,13 @@ test('multi-sync skips the current and earlier escaped URLs and uses the article
   await post({message_id:44,text,entities:[{type:'text_link',offset:3,length:6,url:article}]});
   await post({message_id:45,text});
   db.prepare("UPDATE channel_posts SET synced_url=CASE WHEN message_id=45 THEN ? ELSE ? END").run(article,link);
-  const payload = {sourceType:'rss',sourceLabel:'A & B',link:article,plainText:text,bodyHtml:'RSS body'};
+  const payload = {sourceType:'rss',sourceLabel:'A & B @vercel',link:article,plainText:text,bodyHtml:'RSS body'};
   db.prepare(`INSERT INTO deliveries(feed_key,item_key,message,target_chat_id,payload_json)
     VALUES('rss','one','RSS body','-199',?)`).run(JSON.stringify(payload));
   assert.equal((await poll()).deliveriesSent,1);
   assert.deepEqual(methods,['editMessageText']);
   assert.equal(sent[0].message_id,43);
-  assert.ok(sent[0].text.endsWith('<i>A &amp; B 已同步 · <a href="'+escaped+'">查看原文 ↗</a></i>'));
+  assert.ok(sent[0].text.endsWith('<i>A &amp; B @\u2060vercel 已同步 · <a href="'+escaped+'">查看原文 ↗</a></i>'));
   assert.equal(one('SELECT synced_url FROM channel_posts WHERE message_id=44').synced_url,link);
 });
 

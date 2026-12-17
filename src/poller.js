@@ -1,7 +1,7 @@
 import { fetchFeed, feedOptions, identities } from './feeds.js';
 import { camel, ensureV2Migrated, first, rows, run, seenStatements, statement } from './storage.js';
 import { appendFooter, computeTextSimilarity, normalizeForDedup, renderPayload } from './render.js';
-import { deliverPayload, escapeHtml, resolveFeedDisplayName, sendTelegramMessage, telegram } from './telegram.js';
+import { defang, deliverPayload, escapeHtml, resolveFeedDisplayName, sendTelegramMessage, telegram } from './telegram.js';
 
 export function health(db, feed, result, error = null) {
   return statement(db, `UPDATE feeds SET last_polled_at=unixepoch(),last_status=?,last_error=?,
@@ -94,7 +94,7 @@ async function syncPost(db, token, d, { plainText, link, sourceType, sourceLabel
     recent.splice(recent.indexOf(matched), 1);
   }
   const label = sourceType === 'x' ? '查看原帖 ↗' : '查看原文 ↗';
-  const source = sourceType === 'x' ? 'X 状态' : escapeHtml(sourceLabel) + ' ';
+  const source = sourceType === 'x' ? 'X 状态' : escapeHtml(defang(sourceLabel)) + ' ';
   const tag = `<i>${source}已同步 · <a href="${escapedLink}">${label}</a></i>`;
   const html = appendFooter(raw_html, tag);
   let edited = false;

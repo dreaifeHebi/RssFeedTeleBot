@@ -1,4 +1,4 @@
-import { XMLParser, XMLValidator } from 'fast-xml-parser';
+import { XMLBuilder, XMLParser, XMLValidator } from 'fast-xml-parser';
 import { sha256Hex } from './security.js';
 
 // Only errors raised here can be exposed in health records.
@@ -48,7 +48,9 @@ export function feedOptions(config) {
 }
 
 // Match v1 XML value parsing so numeric GUIDs keep their existing identity.
-const parser = new XMLParser({ ignoreAttributes: false });
+// Keep mixed text and inline tags in the Atom XHTML div in their original order.
+const parser = new XMLParser({ ignoreAttributes: false, stopNodes: ['feed.entry.content.div'] });
+const xhtml = new XMLBuilder({ ignoreAttributes: false, stopNodes: ['div'] });
 const text = value => String(typeof value === 'object' ? value?.['#text'] ?? '' : value ?? '').trim();
 const list = value => value == null ? [] : [value].flat();
 
@@ -59,9 +61,15 @@ export function parseFeed(xml, { maxItems = 20 } = {}) {
   if (channel == null) throw new FeedError('Unsupported feed format');
   const items = list(channel.entry ?? channel.item).slice(0, maxItems).map(item => {
     const links = list(item.link);
-    const link = links.find(l => l['@_rel'] === 'alternate') ?? links[0];
+    const link = links.find(l => l['@_rel'] === 'alternate') ?? links.find(l => l['@_rel'] !== 'enclosure');
     const guid = text(item.guid ?? item.id ?? item['dc:identifier'] ?? item['@_rdf:about']);
-    return { title: text(item.title), link: text(link?.['@_href'] ?? link), guid, id: guid,
+    const content = item['content:encoded'] ?? item.content ?? item.description ?? item.summary;
+    const rawHtml = content?.['@_type'] === 'xhtml' && content['#text'] == null ? xhtml.build(content) : text(content);
+    const enclosures = ['enclosure','media:content','media:thumbnail'].flatMap(key => list(item[key]))
+      .concat(links.filter(l => l['@_rel'] === 'enclosure'))
+      .map(e => ({ url: text(e?.['@_url'] ?? e?.['@_href']), type: text(e?.['@_type']) }))
+      .filter(e => /^https?:\/\//i.test(e.url) && URL.canParse(e.url));
+    return { rawHtml, enclosures, title: text(item.title), link: text(link?.['@_href'] ?? link), guid, id: guid,
       pubDate: text(item.published ?? item.updated ?? item.pubDate ?? item.date ?? item['dc:date']) };
   });
   return { title: text(channel.title ?? channel.channel?.title),

@@ -91,6 +91,7 @@ test('parseFeed normalizes RSS and enforces maxItems', () => {
   assert.deepEqual(feed.items, [{
     title: 'First <story>',
     link: 'https://example.com/posts/1?utm_source=test&b=2',
+    rawHtml: '', enclosures: [],
     guid: 'post-1',
     id: 'post-1',
     pubDate: 'Fri, 17 Jul 2026 00:00:00 GMT'
@@ -115,6 +116,7 @@ test('parseFeed selects an Atom alternate link and ID', () => {
     items: [{
       title: 'Atom Item',
       link: 'https://example.com/item',
+      rawHtml: '', enclosures: [],
       guid: 'tag:example.com,2026:item',
       id: 'tag:example.com,2026:item',
       pubDate: '2026-07-17T00:00:00Z'

@@ -23,6 +23,34 @@ test('public health, embedded console, CSP and offline demo',async()=>{
   assert.deepEqual(await (await workerFetch(new Request('https://worker.test/healthz'),{})).json(),{ok:true});
 });
 
+test('console deletes require two taps on the same button within three seconds',async t=>{
+  const html=await (await workerFetch(new Request('https://worker.test/console'),{})).text();
+  const [,script]=html.match(/<script nonce="[^"]+" type="module">([\s\S]+?)<\/script>/);
+  assert.doesNotMatch(script,/\bconfirm\s*\(/);
+  t.mock.timers.enable({apis:['Date','setTimeout']});
+  const node=()=>({dataset:{},append(label){this.textContent=label},prepend(){},setAttribute(){}});
+  const document={querySelector:node,querySelectorAll:()=>[],createElement:node,createElementNS:node};
+  const calls=[];
+  const makeButton=new Function('document','location','window','onChange',
+    script+'\nchange=onChange; return deleteButton')(document,{search:''},{},(...args)=>calls.push(args));
+  const remove=makeButton('删除','feeds/1'), clear=makeButton('清空失败','deliveries/dead');
+  await remove.onclick();
+  assert.equal(remove.dataset.armed,'1');
+  assert.equal(remove.textContent,'再点确认删除');
+  t.mock.timers.tick(2999);
+  await clear.onclick();
+  assert.deepEqual(calls,[]);
+  t.mock.timers.tick(1);
+  assert.equal(remove.dataset.armed,undefined);
+  assert.equal(remove.textContent,'删除');
+  await clear.onclick();
+  assert.equal(clear.textContent,'清空失败');
+  await remove.onclick();
+  assert.deepEqual(calls,[['deliveries/dead','DELETE']]);
+  await remove.onclick();
+  assert.deepEqual(calls,[['deliveries/dead','DELETE'],['feeds/1','DELETE']]);
+});
+
 function setup(t,options,telegram) {
   const data=fixture(t,options);
   const {sent}=fakeFetch(t,undefined,telegram);
@@ -122,4 +150,12 @@ test('strangers cannot register destinations via invites or channel posts, but /
   await post({ update_id: 6, channel_post: { ...channel_post, chat: { ...chat, id: -201 } } });
   await post({ update_id: 7, my_chat_member: { ...invite, chat: { ...chat, id: -202, type: 'group' } } });
   assert.equal(one('SELECT count(*) n FROM destinations').n, 3);
+});
+
+test('console groups feed and destination pills with wrapping and explains relay permissions',async()=>{
+  const html = await (await workerFetch(new Request('https://worker.test/console'),{})).text();
+  assert.match(html,/\.tags\{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px\}/);
+  assert.match(html,/box\('tags',el\('span','pill blue','原生直出'\)/);
+  assert.match(html,/const tags = box\('tags'\)[\s\S]*tags\.append\(.*查重同步[\s\S]*tags\.append\(.*私聊代投[\s\S]*info\.append\(tags\)/);
+  assert.match(html,/未设置 ADMIN_USER_IDS，仅目标聊天或频道的创建者和管理员可以私聊代投/);
 });

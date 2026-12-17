@@ -1,5 +1,6 @@
 import { canManageChat, parseCommand, verifyWebhookRequest } from './security.js';
-import { defaultTitle, ensureV2Migrated, first, run, stats } from './storage.js';
+import { defaultTitle, ensureV2Migrated, first, run, statement, stats } from './storage.js';
+import { entitiesToHtml, normalizeForDedup } from './render.js';
 import { escapeHtml, sendTelegramMessage, telegram } from './telegram.js';
 
 function register(db, chat, thread = '') {
@@ -11,6 +12,47 @@ function register(db, chat, thread = '') {
     String(chat.id), thread, label, thread ? 'topic' : chat.type || 'chat', defaultTitle(chat.id, thread));
 }
 
+function record(db, chat, thread, id, html, text, media, relay = false, date = null) {
+  return db.batch([
+    statement(db, `INSERT INTO channel_posts(chat_id,thread_id,message_id,raw_html,norm_text,has_media,bot_authored,posted_at)
+      VALUES(?,?,?,?,?,?,?,coalesce(?,unixepoch())) ON CONFLICT(chat_id,message_id) DO UPDATE SET
+      thread_id=excluded.thread_id,raw_html=excluded.raw_html,norm_text=excluded.norm_text,has_media=excluded.has_media,
+      bot_authored=max(bot_authored,excluded.bot_authored)`,
+      chat, thread, id, html, normalizeForDedup(text), Number(media), Number(relay), date),
+    statement(db, `DELETE FROM channel_posts WHERE chat_id=? AND (posted_at<unixepoch()-604800 OR message_id NOT IN
+      (SELECT message_id FROM channel_posts WHERE chat_id=? ORDER BY posted_at DESC,message_id DESC LIMIT 50))`, chat, chat)
+  ]);
+}
+
+async function relay(db, config, msg, text, html) {
+  const token = config.telegramBotToken;
+  const dest = await first(db, 'SELECT * FROM destinations WHERE default_relay=1 ORDER BY id LIMIT 1');
+  if (!dest) return;
+  const { chat_id, thread_id } = dest, photo = msg.photo?.at(-1)?.file_id, video = msg.video?.file_id;
+  if (!photo && !video && !(msg.text && html)) return;
+  if (!config.adminUserIds.size) {
+    const member = await telegram(token, 'getChatMember', { chat_id, user_id: msg.from.id });
+    if (!member.ok && !member.permanent) throw new Error(member.error);
+    if (!['creator','administrator'].includes(member.result?.status)) return;
+  }
+  const result = photo || video ? await telegram(token, photo ? 'sendPhoto' : 'sendVideo', {
+    chat_id, message_thread_id: Number(thread_id) || undefined, [photo ? 'photo' : 'video']: photo || video,
+    caption: html || undefined, parse_mode: 'HTML'
+  }) : await sendTelegramMessage(token, chat_id, thread_id, html, { disablePreview: false });
+  if (result.permanent) {
+    await sendTelegramMessage(token, String(msg.chat.id), '', '❌ 代投失败：' + escapeHtml(result.error));
+    return;
+  }
+  if (!result.ok) throw new Error(result.error);
+  const id = result.result?.message_id;
+  if (!id) return;
+  // Telegram already published the message. Retrying this update would duplicate it.
+  try {
+    await record(db, chat_id, thread_id || '', id, html, text, !!(photo || video), true);
+    await sendTelegramMessage(token, String(msg.chat.id), '', '✅ 已代投至「' + escapeHtml(dest.title) + '」(#' + id + ')');
+  } catch {}
+}
+
 async function handle(update, db, config, origin) {
   const canRegister = from => !config.adminUserIds.size || config.adminUserIds.has(String(from?.id));
   const membership = update.my_chat_member;
@@ -20,10 +62,25 @@ async function handle(update, db, config, origin) {
       await register(db, chat);
     return;
   }
-  const msg = update.message || update.channel_post;
-  const cmd = parseCommand(msg?.text, config.botUsername)?.name;
-  if (!msg?.chat?.id || !['id','panel','menu','start'].includes(cmd) || (update.channel_post && cmd !== 'id')) return;
+  const msg = update.message || update.channel_post || update.edited_channel_post;
+  if (!msg?.chat?.id) return;
   const chat = msg.chat, thread = String(msg.message_thread_id ?? '');
+  const body = msg.text ?? msg.caption ?? '';
+  const html = () => entitiesToHtml(body, msg.entities ?? msg.caption_entities);
+  if (!update.message || ['group','supergroup'].includes(chat.type)) {
+    if (update.edited_channel_post && msg.message_id && !body.trim())
+      await run(db, 'DELETE FROM channel_posts WHERE chat_id=? AND message_id=?', String(chat.id), msg.message_id);
+    if (msg.message_id && body.trim() && await first(db,
+      'SELECT 1 FROM destinations WHERE chat_id=? AND thread_id=?', String(chat.id), thread))
+      await record(db, String(chat.id), thread, msg.message_id, html(), body,
+        !!(msg.photo || msg.video || msg.document || msg.animation), false, msg.date);
+    if (update.edited_channel_post) return;
+  } else if (chat.type === 'private' && !body.trimStart().startsWith('/')) {
+    if (await canManageChat({ message: msg, config })) await relay(db, config, msg, body, html());
+    return;
+  }
+  const cmd = parseCommand(msg.text, config.botUsername)?.name;
+  if (!['id','panel','menu','start'].includes(cmd) || (update.channel_post && cmd !== 'id')) return;
   const allowed = update.channel_post
     ? canRegister(msg.from) || await first(db, 'SELECT 1 FROM destinations WHERE chat_id=? LIMIT 1', String(chat.id))
     : await canManageChat({ message: msg, config,

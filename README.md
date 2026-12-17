@@ -1,4 +1,4 @@
-# RssFeedTeleBot v2
+# RssFeedTeleBot v2.1
 
 [简体中文](README_CN.md)
 
@@ -33,21 +33,28 @@ Use your own D1 database ID in `wrangler.toml` and bind it as `SQL`. For a new i
 
 Set at least one console credential. Every allowed admin can manage all feeds and destinations. Telegram signs Mini App `initData`, which the Worker authenticates for up to 24 hours. Without `ADMIN_USER_IDS`, private users and group administrators can register chats and see counts. They still need a browser token to manage the console. With neither method configured the API returns 503.
 
-Apply D1 migrations before publishing. The GitHub workflow verifies the bundle, applies migrations and deploys with `--keep-vars` to preserve Dashboard settings. Provide `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` and both Telegram secrets. Optional `D1_ID` and `KV_ID` override the checked-in IDs. Optional `ADMIN_TOKEN` updates the Worker secret when supplied.
+Apply D1 migrations before publishing. For v2 databases, apply only the new `0004_native_sync_v2_1.sql`. The GitHub workflow verifies the bundle, applies migrations and deploys with `--keep-vars` to preserve Dashboard settings. Provide `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` and both Telegram secrets. Optional `D1_ID` and `KV_ID` override the checked-in IDs. Optional `ADMIN_TOKEN` updates the Worker secret when supplied.
 
-Register the public HTTPS URL with Telegram's `setWebhook` method. Set `url` to the Worker root or `/webhook`, `secret_token` to the exact webhook secret, and `allowed_updates` to `["message","channel_post","my_chat_member"]`. The public `GET /healthz` endpoint returns `{"ok":true}`.
+Register the public HTTPS URL with Telegram's `setWebhook` method. Set `url` to the Worker root or `/webhook`, `secret_token` to the exact webhook secret, and `allowed_updates` to `["message","channel_post","edited_channel_post","my_chat_member"]`. The public `GET /healthz` endpoint returns `{"ok":true}`.
 
 ## Route and monitor posts
 
 1. Add the bot with posting rights. Send `/id` in a chat, topic or channel to see IDs. With `ADMIN_USER_IDS` set, only listed users can register a new destination via `/id` or by adding the bot. Anonymous channel posts can refresh an existing destination. Leaving keeps its settings.
 2. Send `/panel` in private chat (`/menu` and `/start` also work), or open the Worker in a browser. In groups these commands register the group or topic.
-3. Preview a feed URL, X handle or YouTube username, handle or `UC…` channel ID. Check one or more destinations. Each URL is stored once and can reach many chats and topics. New feeds skip existing items by default. Skipping the initial fetch defers that baseline to the first successful poll. Changing an existing URL resets its history and may send existing items.
+3. Preview a feed URL, X handle or YouTube username, handle or `UC…` channel ID. Check one or more destinations. Each URL is stored once and can reach many chats and topics. New feeds skip existing items by default. Skipping the initial fetch defers that baseline to the first successful poll. Changing a URL resets its history, except for RSSHub filter changes on the same X handle.
 4. Test a feed or send its latest item immediately. Test sends bypass deduplication. Use the outbox to retry failed deliveries. Removing a route stops future enqueueing. Already queued deliveries retain their original target.
 
-Cron runs every three minutes (`*/3 * * * *`). A D1 lease prevents overlapping polls. Each run rotates through up to five enabled feeds with targets and attempts up to 30 Telegram sends. Each fetch allows two redirects, 10 seconds, 1 MiB and 20 items. ETag and Last-Modified avoid reparsing unchanged XML. D1 retains up to 500 aliases per feed after processing. Telegram 4xx errors go straight to the failed queue, except for 429, which stops sending for this run. Rate limits, server errors and network failures retry with exponential backoff for up to ten attempts. Sent deliveries and processed updates expire after seven days, failed deliveries after 30 days.
+### Rendering and personal channels
+
+- **Card** (`card`) keeps the compact linked title and optional preview. Existing feeds, new RSS feeds and YouTube feeds default to card. **Native** (`native`) is the default for new X feeds. It sends formatted text with up to ten photos or videos. Posts above the inline limit (280 characters by default, configurable from 80 to 2,000) use an excerpt and a large preview.
+- X feeds can filter quotes, reposts and replies independently. Handles generate RSSHub routes with `includeReplies`, `includeRts` and `includeReplyContext`. Parent context requires replies. Pasted custom URLs stay intact. Filtered items returned by the feed count as seen.
+- Use the numeric channel ID from `/id`. D1 keeps up to 50 manual or relayed posts per registered chat for seven days in `channel_posts`, including edits. Enable **查重同步** to compare each delivery with the latest 30 posts from the past 72 hours. At or above the threshold (default 65%), the bot appends a sync link to the best match. If Telegram refuses the edit, choose a linked reply or a silent skip.
+- Private relay is limited to users in `ADMIN_USER_IDS`. If the list is empty, the bot checks membership with Telegram and allows only the destination’s creator and administrators. Select one **私聊代投** destination. Private non-command text, photos and videos go directly there. The bot can edit its own post or caption when a matching feed item arrives.
+
+Cron runs every three minutes (`*/3 * * * *`). A D1 lease prevents overlapping polls. Each run rotates through up to five enabled feeds with targets and attempts up to 30 Telegram sends. Each fetch allows two redirects, 10 seconds, 1 MiB and 20 items. ETag and Last-Modified avoid reparsing unchanged XML. D1 retains up to 500 aliases per feed after processing. If Telegram cannot fetch media, the bot retries as text. Unhandled Telegram 4xx errors go to the failed queue, except for 429, which stops sending for this run. Rate limits, server errors and network failures retry with exponential backoff for up to ten attempts. Sent deliveries and processed updates expire after seven days, failed deliveries after 30 days.
 
 ## Upgrade from v1 without downtime
 
-Apply `0003_web_console_v2.sql` after the two original migrations while v1 is still running. Keep the original D1 and KV bindings for the switch. Avoid editing subscriptions during the cutover.
+Apply `0003_web_console_v2.sql` and `0004_native_sync_v2_1.sql` after the two original migrations while v1 is still running. Keep the original D1 and KV bindings for the switch. Avoid editing subscriptions during the cutover.
 
 The first authenticated state request, accepted webhook or poll imports any remaining KV subscriptions, resolves D1 routing before legacy forwarding defaults, and merges destinations by feed URL. It copies `sent_guids:*`, delivery identities and the poll cursor before committing the `v2_flat_routing_migrated_v1` marker in `app_meta`. An interrupted migration can retry. Check the marker and routes before removing the KV binding. V2 never writes KV and stops reading it after migration. Legacy tables remain available for inspection. Subsequent v2 edits are stored only in the new tables.

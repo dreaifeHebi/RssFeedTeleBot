@@ -4,6 +4,8 @@ import { createHmac } from 'node:crypto';
 import { fixture, fakeFetch, rss } from './support.js';
 import { sha256Hex } from '../src/security.js';
 
+const xParams = '/includeReplies=true&includeRts=true&includeReplyContext=true';
+
 function sign(token, user=7, offset=0) {
   const params = new URLSearchParams({
     user: JSON.stringify({id:user,first_name:'A + 李'}), query_id:'abc=123',
@@ -44,7 +46,7 @@ test('preview resolves all RSSHub routes without persistence, validates hosts an
   for (const [type,input,route] of [['x','@owner','twitter/user/owner'],['youtube','name','youtube/user/name'],
     ['youtube','@name','youtube/user/name'],['youtube','UC0123','youtube/channel/UC0123']]) {
     const preview=await api('feeds/preview','POST',{type,input});
-    assert.equal(preview.url,'https://hub.test/root/'+route);
+    assert.equal(preview.url,'https://hub.test/root/'+route+(type==='x'?xParams:''));
     assert.equal(preview.discoveredTitle,'Daily & Tech');
     assert.equal(preview.itemCount,1);
     assert.deepEqual(Object.keys(preview.sampleItems[0]),['title','link','pubDate']);
@@ -67,7 +69,7 @@ test('create and edit accept handles or validated full URLs for X and YouTube', 
     assert.equal(fetched.at(-1).url, url);
     const path = 'feeds/' + feed.id;
     const edited = await api(path, 'PATCH', { url: handle });
-    assert.equal(edited.feed.url, 'https://hub.test/root/' + route);
+    assert.equal(edited.feed.url, 'https://hub.test/root/' + route + (type === 'x' ? xParams : ''));
     assert.equal(edited.feed.feedKey, await sha256Hex(edited.feed.url));
     assert.equal((await api(path, 'PATCH', { url })).feed.url, url);
     for (const unsafe of ['ftp://custom.test/feed', 'http://localhost/rss', 'https://outside.test/rss']) {

@@ -124,6 +124,7 @@ export async function ensureV2Migrated({ SQL: db, DB: kv }) {
   batch.push(statement(db, 'INSERT INTO app_meta(key,value) VALUES(?,?)', marker, JSON.stringify(stats)));
   try { await db.batch(batch); }
   catch (error) { if (!await readMeta(db, marker)) throw error; }
+  return stats;
 }
 
 export function stats(db) {

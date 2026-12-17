@@ -134,3 +134,71 @@ test('a failed enqueue transaction does not commit validators or seen aliases',a
   db.exec('DROP TRIGGER fail');
   assert.equal((await poll()).deliveriesSent,1);
 });
+
+for (const mode of ['normal','media fallback','edit and reply']) {
+  test('scheduled request budget counts every feed hop and Telegram call for '+mode, async t => {
+    const {api,add,poll,one,db} = await setup(t);
+    const normal = mode === 'normal', sync = mode === 'edit and reply';
+    const body = 'Overlapping channel post';
+    if (sync) await api('destinations/1','PATCH',{syncDedup:true});
+    const xml = '<rss><channel>'+Array.from({length:6},(_,i)=>
+      `<item><guid>${i}</guid><link>https://site.test/post/${i}</link><description><![CDATA[${body}<img src="https://cdn.test/1.jpg">]]></description></item>`
+    ).join('')+'</channel></rss>';
+    const {sent,fetched} = fakeFetch(t, url => {
+      if (normal || url.endsWith('/final')) return new Response(xml);
+      return Response.redirect(url.endsWith('/hop') ? 'https://site.test/final' : 'https://site.test/hop',302);
+    }, (payload,url) => {
+      if (!normal && (url.endsWith('sendPhoto') || url.endsWith('editMessageText')))
+        return Response.json({ok:false,description:sync?"message can't be edited":'WEBPAGE_MEDIA_EMPTY'},{status:400});
+      return Response.json({ok:true});
+    });
+    for (let i=0;i<5;i++) await add('https://site.test/feed/'+i,{renderMode:'native'});
+    if (sync) {
+      const row = "INSERT INTO channel_posts(chat_id,thread_id,message_id,raw_html,norm_text) VALUES('-123','91',1,?,'overlappingchannelpost')";
+      db.prepare(row).run(body);
+    }
+    const result = await poll();
+    assert.equal(result.deliveriesEnqueued,30);
+    assert.equal(fetched.length,normal?5:15);
+    assert.equal(sent.length,30);
+    assert.equal(result.deliveriesSent,normal?30:15);
+    assert.equal(one("SELECT count(*) n FROM deliveries WHERE status='pending' AND attempts=0").n,normal?0:15);
+    if (!normal) {
+      assert.equal(sent.filter(p=>sync?p.reply_parameters:p.caption).length,15);
+      assert.equal((await poll()).deliveriesSent,15);
+      assert.equal(one("SELECT count(*) n FROM deliveries WHERE status='pending'").n,0);
+    }
+  });
+}
+
+test('D1 budget leaves room for delivery status and lease release across many distinct topics',async t=>{
+  const {db,env,poll,one} = await setup(t);
+  const {sent} = fakeFetch(t);
+  db.exec(`WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<30)
+    INSERT INTO destinations(chat_id,thread_id,sync_dedup) SELECT '-123',i,1 FROM seq;
+    INSERT INTO deliveries(feed_key,item_key,message,target_chat_id,target_thread_id,payload_json)
+    SELECT 'feed','item','message',chat_id,thread_id,
+      '{"link":"https://site.test/post","plainText":"message","bodyHtml":"message"}'
+    FROM destinations WHERE sync_dedup=1`);
+  const prepare = t.mock.method(env.SQL,'prepare'), batch = t.mock.method(env.SQL,'batch');
+  const {deliveriesSent} = await poll();
+  const calls = prepare.mock.callCount() - batch.mock.calls.reduce((n,c)=>n+c.arguments[0].length-1,0);
+  assert.ok(calls<=50);
+  assert.ok(deliveriesSent>0 && deliveriesSent<30);
+  assert.equal(sent.length,deliveriesSent);
+  assert.equal(one("SELECT count(*) n FROM deliveries WHERE status='sent'").n,deliveriesSent);
+  assert.equal(one("SELECT count(*) n FROM deliveries WHERE status='pending' AND attempts=0").n,30-deliveriesSent);
+  assert.equal(one('SELECT count(*) n FROM operational_leases').n,0);
+  assert.equal((await poll()).deliveriesSent,30-deliveriesSent);
+});
+
+test('budget admits a final delivery at 44 requests and defers the next row without an attempt',async t=>{
+  const {db,poll,one} = await setup(t,{MAX_TELEGRAM_SENDS_PER_RUN:'100'});
+  const {sent} = fakeFetch(t);
+  db.exec(`WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<46)
+    INSERT INTO deliveries(feed_key,item_key,message,target_chat_id) SELECT 'feed',i,'message','-123' FROM seq`);
+  assert.equal((await poll()).deliveriesSent,45);
+  assert.equal(sent.length,45);
+  assert.deepEqual(one("SELECT id,attempts FROM deliveries WHERE status='pending'"),{id:46,attempts:0});
+  assert.equal((await poll()).deliveriesSent,1);
+});

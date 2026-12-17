@@ -9,6 +9,7 @@ export function resolveFeedDisplayName(feed) {
   if (!URL.canParse(feed.url)) return 'RSS';
   const url = new URL(feed.url);
   const parts = url.pathname.split('/').filter(Boolean);
+  if (feed.type === 'x' && parts.at(-1)?.includes('=')) parts.pop();
   if (parts.length && ['youtube','x'].includes(feed.type))
     return (feed.type === 'x' ? 'X @' : 'YouTube @') + parts.at(-1).replace(/^@/, '');
   return [url.hostname, ...parts.slice(0, 1)].join('/');
@@ -25,9 +26,9 @@ export function renderFeedMessage(item, sourceLabel) {
   return lines.join('\n');
 }
 
-export async function telegram(token, method, payload) {
+export async function telegram(token, method, payload, fetchFn = globalThis.fetch) {
   try {
-    const response = await fetch('https://api.telegram.org/bot' + token + '/' + method, {
+    const response = await fetchFn('https://api.telegram.org/bot' + token + '/' + method, {
       method: 'POST', redirect: 'manual', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload), signal: AbortSignal.timeout(10000)
     });
@@ -42,7 +43,22 @@ export async function telegram(token, method, payload) {
   } catch { return { ok: false, error: 'Telegram network error' }; }
 }
 
-export function sendTelegramMessage(token, chatId, threadId, text, { disablePreview = true, replyMarkup } = {}) {
+export function sendTelegramMessage(token, chatId, threadId, text,
+  { disablePreview = true, replyMarkup, replyParameters, preview, fetchFn } = {}) {
   return telegram(token, 'sendMessage', { chat_id: chatId, message_thread_id: threadId ? Number(threadId) : undefined,
-    text, parse_mode: 'HTML', link_preview_options: { is_disabled: Boolean(disablePreview) }, reply_markup: replyMarkup });
+    text, parse_mode: 'HTML', link_preview_options: preview || { is_disabled: Boolean(disablePreview) },
+    reply_markup: replyMarkup, reply_parameters: replyParameters }, fetchFn);
+}
+
+export async function deliverPayload(token, chatId, threadId, { bodyHtml, media = [], preview }, fetchFn) {
+  if (media.length) {
+    const target = { chat_id: chatId, message_thread_id: threadId ? Number(threadId) : undefined };
+    const caption = { caption: bodyHtml, parse_mode: 'HTML' }, { type, url } = media[0];
+    const res = media.length === 1
+      ? await telegram(token, type === 'photo' ? 'sendPhoto' : 'sendVideo', { ...target, ...caption, [type]: url }, fetchFn)
+      : await telegram(token, 'sendMediaGroup', { ...target, media: media.map(({ type, url }, i) =>
+        ({ type, media: url, ...(!i && caption) })) }, fetchFn);
+    if (res.status !== 400 || !/WEBPAGE_CURL_FAILED|WEBPAGE_MEDIA_EMPTY|wrong file identifier|failed to get HTTP URL content|wrong type of the web page content/i.test(res.error)) return res;
+  }
+  return sendTelegramMessage(token, chatId, threadId, bodyHtml, { preview, fetchFn });
 }

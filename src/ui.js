@@ -73,6 +73,7 @@ main{padding:30px 0 60px}
 .grow{flex:1;min-width:0}
 .cut{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .row small{font-size:12px;margin-top:3px}
+.tags{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
 .pill{display:inline-flex;font-size:12px;border-radius:6px;padding:4px 9px;white-space:nowrap;gap:6px;font-weight:550}
 .pill:before{content:"";height:6px;width:6px;border-radius:50%;background:currentColor}
 .targets{width:23%}.health{width:15%}.actions{gap:4px}
@@ -162,6 +163,25 @@ const button = (label,fn,cls='') => {
   b.onclick = () => perform(fn,b)
   return b
 }
+function deleteButton(label,path) {
+  let timer, deadline
+  function reset() {
+    delete b.dataset.armed
+    b.textContent = label
+  }
+  const b = button(label,()=>{
+    clearTimeout(timer)
+    if (b.dataset.armed==='1' && Date.now()<deadline) {
+      reset()
+      return change(path,'DELETE')
+    }
+    b.dataset.armed='1'
+    b.textContent='再点确认删除'
+    deadline = Date.now()+3000
+    timer = setTimeout(reset,3000)
+  },'danger')
+  return b
+}
 function select(options,value) {
   const node = el('select','')
   for (const [v,label] of Object.entries(options)) node.add(new Option(label,v))
@@ -197,18 +217,23 @@ const kinds = {chat:'聊天',private:'私聊',group:'群组',supergroup:'超级�
 const pages = {feeds:'订阅源',destinations:'目标簿',deliveries:'发件箱'}
 const now = () => Math.floor(Date.now()/1000)
 const time = stamp => stamp ? new Date(stamp*1000).toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}) : '尚未抓取'
+const filters = {xIncludeQuotes:'包含引帖 Quote',xIncludeReposts:'包含纯转帖 Repost',xIncludeReplies:'包含回复评论 Reply',xReplyContext:'评论附带父帖上下文'}
+const xParams = f => '/includeReplies='+f.xIncludeReplies+'&includeRts='+f.xIncludeReposts+'&includeReplyContext='+(f.xIncludeReplies&&f.xReplyContext)
 function demoData() {
+  const defaults = Object.fromEntries(Object.keys(filters).map(k=>[k,true]))
   const destinations = [
     ['技术日报','-10018830072','','channel'],['设计与产品','-10017261035','42','topic'],['个人收藏','78126509','','private']
-  ].map(([title,chatId,threadId,kind],i)=>({id:i+1,title,chatId,threadId,kind}))
+  ].map(([title,chatId,threadId,kind],i)=>({id:i+1,title,chatId,threadId,kind,
+    syncDedup:i===0,defaultRelay:i===0,dedupThreshold:65,dedupFallback:'reply'}))
   const feeds = [
     ['Cloudflare Blog','rss','blog.cloudflare.com/rss/',[1,3],200],
-    ['@vercel','x','rsshub.app/twitter/user/vercel',[1],304],
+    ['@vercel','x','rsshub.app/twitter/user/vercel'+xParams(defaults),[1],304],
     ['Figma','youtube','rsshub.app/youtube/user/Figma',[2,3],200],
     ['少数派 · 推荐','rss','sspai.com/feed',[2],503],
     ['Hacker News','rss','news.ycombinator.com/rss',[1],304],
     ['The GitHub Blog','rss','github.blog/feed/',[3],0]
   ].map(([name,type,path,destinationIds,lastStatus],i)=>({id:i+1,name,type,url:'https://'+path,destinationIds,lastStatus,
+    renderMode:type==='x'?'native':'card',inlineCharLimit:280,...defaults,
     lastError:lastStatus===503?'HTTP 503 · 服务暂不可用':'',enabled:!!lastStatus,linkPreview:i===2,lastPolledAt:now()-80-i*61}))
   const deliveries = ['dead','pending','pending','sent','sent'].map((status,i)=>({id:i+1,status,
     message:['Introducing Workers Builds','Shipping faster with Vercel','Design systems at scale','本周工具精选','A guide to SQLite'][i],
@@ -233,8 +258,12 @@ function simulate(path,method,body) {
     if (key==='feeds') {
       const input = body.url ?? body.input
       const route = body.type==='x'?'twitter/user':input.startsWith('UC')?'youtube/channel':'youtube/user'
-      body.url = body.type==='rss'||input.includes('://') ? input : 'https://rsshub.app/'+route+'/'+input.replace(/^@/,'')
-    }
+      body.url = body.type==='rss'||input.includes('://') ? input : 'https://rsshub.app/'+route+'/'+encodeURIComponent(input.replace(/^@/,''))
+      if (body.type==='x' && (!input.includes('://') || (input===item?.url && Object.keys(filters).some(k=>item[k]!==body[k])))) {
+        const base = body.url.match(/^https:\/\/rsshub\.app\/twitter\/user\/[^/?#]+(?=\/[^?#]*$|$)/)
+        if (base) body.url = base[0]+xParams(body)
+      }
+    } else if (key==='destinations' && body.defaultRelay) list.forEach(d=>d.defaultRelay=false)
     if (method==='PATCH') Object.assign(item,body)
     else if (method==='POST') list.unshift({...body,id:Date.now()})
   }
@@ -270,6 +299,7 @@ function feedRow(f) {
   const health = box('health',el('span','pill '+color,badge),small(time(f.lastPolledAt)))
   const targets = box('targets',el('span','cut',names.join('、')||'未分配目标'),small(names.length+' 个目标'))
   const info = box('grow',el('h3','cut',label(f)),small(f.url))
+  if (f.renderMode==='native') info.append(box('tags',el('span','pill blue','原生直出')))
   if (f.lastError) info.append(el('small','red',f.lastError))
   return box('row',tile(f.type,{x:'',youtube:'red',rss:'orange'}[f.type]),info,targets,health,
     box('flex actions',button('测试',()=>test(f),'quiet'),button('编辑',()=>edit(f))))
@@ -277,7 +307,12 @@ function feedRow(f) {
 function otherRow(d) {
   if (page==='destinations') {
     const n = state.feeds.filter(f=>f.destinationIds.includes(d.id)).length
-    return box('row',tile('destinations','blue'),box('grow',el('h3','cut',d.title),small(d.chatId+(d.threadId?' · #'+d.threadId:''))),
+    const info = box('grow',el('h3','cut',d.title),small(d.chatId+(d.threadId?' · #'+d.threadId:'')))
+    const tags = box('tags')
+    if (d.syncDedup) tags.append(el('span','pill green','查重同步'))
+    if (d.defaultRelay) tags.append(el('span','pill blue','私聊代投'))
+    if (tags.childElementCount) info.append(tags)
+    return box('row',tile('destinations','blue'),info,
       box('targets',kinds[d.kind]+' · '+n+' 个订阅'),box('actions flex',button('编辑',()=>edit(d))))
   }
   const action = box('actions flex')
@@ -309,7 +344,7 @@ async function render() {
     filter.onchange = ()=>{status=filter.value;perform(render)}
     tools.replaceChildren(filter)
     if (status==='dead') tools.append(box('flex',button('全部重试',()=>change('deliveries/retry-dead','POST')),
-      button('清空失败',()=>change('deliveries/dead','DELETE'),'danger')))
+      deleteButton('清空失败','deliveries/dead')))
     const current = status
     const items = demo ? mock.deliveries.filter(d=>d.status===status) : (await request('deliveries?status='+status+'&limit=50')).deliveries
     if (page==='deliveries' && status===current) show(items)
@@ -327,7 +362,6 @@ async function render() {
   }
 }
 async function change(path,method,body) {
-  if (method==='DELETE' && !confirm('确认删除？此操作无法撤销。')) return
   const result = await request(path,method,body)
   dialog.close()
   await refresh()
@@ -374,21 +408,42 @@ function edit(item={}) {
     controls[key]=node
     return node
   }
+  function number(key,title,value,min,max) {
+    return Object.assign(field(key,title,item[key]??value),{type:'number',min,max,required:true})
+  }
+  function show(node,visible) {
+    node.parentElement.hidden = node.disabled = !visible
+  }
+  const values = () => Object.fromEntries(Object.entries(controls).filter(([,n])=>!n.disabled)
+    .map(([k,v])=>[k,v.type==='checkbox'?v.checked:v.type==='number'?v.valueAsNumber:v.value.trim()]))
   const route = page+(updating?'/'+item.id:'')
   const targets = []
   if (feeds) {
     const type = field('type','订阅类型',item.type||'rss',types)
     const input = field(updating?'url':'input','订阅网址 / 账号',item.url)
     input.required = true
-    type.onchange=()=>input.placeholder=type.value==='rss'?'https://example.com/feed.xml':type.value==='x'?'@handle':'@handle 或 UC… 频道 ID'
-    type.onchange()
     if (!updating) {
       const area = box('')
       fields.append(button('预览订阅',async()=>{
-        area.replaceChildren(samples(await request('feeds/preview','POST',{type:type.value,input:input.value})))
+        area.replaceChildren(samples(await request('feeds/preview','POST',values())))
       }),area)
     }
     field('name','自定义名称',item.name,null,'留空使用订阅标题')
+    const mode = field('renderMode','呈现模式',item.renderMode||'card',{card:'紧凑标题卡片',native:'原生正文 + 媒体直出'})
+    const limit = number('inlineCharLimit','全文直出字数上限',280,80,2000)
+    const preview = field('linkPreview','显示 Telegram 链接预览',item.linkPreview??false)
+    const toggles = Object.entries(filters).map(([key,title])=>field(key,title,item[key]??true))
+    mode.onchange=()=>{
+      show(limit,mode.value==='native')
+      show(preview,mode.value==='card')
+    }
+    type.onchange=()=>{
+      input.placeholder=type.value==='rss'?'https://example.com/feed.xml':type.value==='x'?'@handle':'@handle 或 UC… 频道 ID'
+      if (!updating) mode.value=type.value==='x'?'native':'card'
+      toggles.forEach(n=>show(n,type.value==='x'))
+      mode.onchange()
+    }
+    type.onchange()
     const choices = box('box stack',el('h3','','推送目标'))
     for (const d of state.destinations) {
       const check = el('input','')
@@ -400,7 +455,6 @@ function edit(item={}) {
     if (!targets.length) choices.append(small('请在目标簿添加目标后分配'))
     fields.append(choices)
     field('enabled','启用轮询',item.enabled??true)
-    field('linkPreview','显示 Telegram 链接预览',item.linkPreview??false)
     if (!updating) {
       field('seedLatestAsSeen','仅推送新增内容（跳过历史文章）',true)
       field('skipInitialFetch','跳过首次抓取（上游不可用时）',false)
@@ -410,13 +464,22 @@ function edit(item={}) {
     field('chatId','Chat ID',item.chatId,null,'-100… 或 @channelusername').required=true
     field('threadId','Topic ID（可选）',item.threadId)
     field('kind','目标类型',item.kind||'chat',kinds)
+    const sync = field('syncDedup','开启个人频道同内容查重（X 重合时自动标已同步）',item.syncDedup??false)
+    const threshold = number('dedupThreshold','重合相似度阈值 (%)',65,30,95)
+    const fallback = field('dedupFallback','手发原帖不可原地编辑时',item.dedupFallback||'reply',
+      {reply:'引用原帖补一行同步链接',silent:'静默跳过不补发'})
+    sync.onchange=()=>[threshold,fallback].forEach(n=>show(n,sync.checked))
+    sync.onchange()
+    field('defaultRelay','设为私聊默认代投频道（私聊发给 Bot 的图文直接代发到此频道，支持后续原地追加同步状态）',item.defaultRelay??false)
+    if (!demo && !state.meta.hasMiniAppAuth)
+      fields.append(el('p','red','未设置 ADMIN_USER_IDS，仅目标聊天或频道的创建者和管理员可以私聊代投。'))
   }
   const save = el('button','primary','保存')
-  form.append(el('footer','', updating ? button('删除',()=>change(route,'DELETE'),'danger') :
+  form.append(el('footer','', updating ? deleteButton('删除',route) :
     button('取消',()=>dialog.close(),'quiet'),save))
   form.onsubmit = event=>{
     event.preventDefault()
-    const body = Object.fromEntries(Object.entries(controls).map(([k,v])=>[k,v.type==='checkbox'?v.checked:v.value.trim()]))
+    const body = values()
     if (feeds) body.destinationIds=targets.filter(([c])=>c.checked).map(([,id])=>id)
     perform(()=>change(route,updating?'PATCH':'POST',body),save)
   }

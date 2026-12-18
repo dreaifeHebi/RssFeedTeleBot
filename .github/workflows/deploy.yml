@@ -94,3 +94,41 @@ jobs:
           RSS_BASE_URL: ${{ secrets.RSS_BASE_URL }}
           PUBLIC_BASE_URL: ${{ secrets.PUBLIC_BASE_URL }}
           ALLOWED_FEED_HOSTS: ${{ secrets.ALLOWED_FEED_HOSTS }}
+      - name: Sync Telegram webhook allowed_updates
+        run: |
+          node - <<'EOF'
+          const token = process.env.TELEGRAM_BOT_TOKEN || '';
+          const secret = process.env.TELEGRAM_WEBHOOK_SECRET || '';
+          const base = (process.env.PUBLIC_BASE_URL || '').trim().replace(/\/+$/, '');
+          const redact = s => String(s || '').replaceAll(token, '[redacted]').replaceAll(secret, '[redacted]');
+          async function call(method, body) {
+            const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(body || {}),
+              signal: AbortSignal.timeout(10000)
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok || !data.ok) throw new Error(`${method} failed (${data.error_code || res.status}): ${data.description || ''}`);
+            return data.result;
+          }
+          try {
+            const info = await call('getWebhookInfo');
+            const current = String(info?.url || '').trim();
+            const url = base.startsWith('https://') ? `${base}/webhook` : current;
+            if (!url.startsWith('https://')) {
+              console.log('::warning::No existing HTTPS webhook URL found and PUBLIC_BASE_URL is unset; open /console -> Webhook once to register.');
+              process.exit(0);
+            }
+            const allowed = ['message', 'channel_post', 'edited_channel_post', 'my_chat_member'];
+            await call('setWebhook', { url, secret_token: secret, allowed_updates: allowed });
+            console.log('Synced Telegram webhook allowed_updates:', allowed.join(', '));
+          } catch (error) {
+            console.error(redact(error?.message || error));
+            process.exit(1);
+          }
+          EOF
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_WEBHOOK_SECRET: ${{ secrets.TELEGRAM_WEBHOOK_SECRET }}
+          PUBLIC_BASE_URL: ${{ secrets.PUBLIC_BASE_URL }}

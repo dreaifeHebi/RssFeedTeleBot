@@ -35,7 +35,7 @@ npx wrangler deploy --dry-run --outdir .wrangler/dry-run
 
 先应用 D1 迁移，再发布 Worker。已有 v2 数据库只需应用新增的 `0004_native_sync_v2_1.sql`。GitHub 工作流会验证打包结果、执行迁移，并通过 `--keep-vars` 保留 Dashboard 变量。请配置 `CLOUDFLARE_API_TOKEN`、`CLOUDFLARE_ACCOUNT_ID` 和两个 Telegram 密钥。可选的 `D1_ID`、`KV_ID` 会覆盖文件中的 ID。提供 `ADMIN_TOKEN` 时工作流会同步此密钥。
 
-通过 Telegram 的 `setWebhook` 方法注册 HTTPS 地址。`url` 指向 Worker 根路径或 `/webhook`，`secret_token` 与 Webhook 密钥保持一致，`allowed_updates` 设为 `["message","channel_post","edited_channel_post","my_chat_member"]`。公开的 `GET /healthz` 返回 `{"ok":true}`。
+可在控制台顶部点击 **Webhook → 一键校准 Webhook**（或由 GitHub Actions 部署工作流自动同步已有 HTTPS 地址），直接使用 Worker 内置密钥完成 `setWebhook` 注册，自动将 `url` 设为 `/webhook` 并启用 `["message","channel_post","edited_channel_post","my_chat_member"]`。公开的 `GET /healthz` 返回 `{"ok":true}`。
 
 ## 订阅与推送
 

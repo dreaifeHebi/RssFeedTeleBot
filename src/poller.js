@@ -87,7 +87,7 @@ async function syncPost(db, token, d, { plainText, link, sourceType, sourceLabel
     if (score > best) { matched = post; best = score; }
   }
   if (!matched) return;
-  const { chat_id, message_id, has_media, raw_html } = matched;
+  const { chat_id, message_id, has_media, raw_html, bot_authored } = matched;
   async function forgetPost() {
     budget.d1--;
     await run(db, 'DELETE FROM channel_posts WHERE chat_id=? AND message_id=?', chat_id, message_id);
@@ -104,7 +104,7 @@ async function syncPost(db, token, d, { plainText, link, sourceType, sourceLabel
         { text: html, link_preview_options: { is_disabled: true } })
     }, fetchFn);
     if (res.status === 400 && /message to edit not found|MESSAGE_ID_INVALID/i.test(res.error)) return forgetPost();
-    if (!res.ok && res.status !== 400) return res;
+    if (!res.ok && res.status !== 400 && !(res.status === 403 && !bot_authored)) return res;
     edited = res.ok || /message is not modified/i.test(res.error);
   }
   if (!edited && d.dedupFallback === 'reply') {

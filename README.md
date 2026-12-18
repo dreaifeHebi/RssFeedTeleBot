@@ -35,7 +35,7 @@ Set at least one console credential. Every allowed admin can manage all feeds an
 
 Apply D1 migrations before publishing. For v2 databases, apply only the new `0004_native_sync_v2_1.sql`. The GitHub workflow verifies the bundle, applies migrations and deploys with `--keep-vars` to preserve Dashboard settings. Provide `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` and both Telegram secrets. Optional `D1_ID` and `KV_ID` override the checked-in IDs. Optional `ADMIN_TOKEN` updates the Worker secret when supplied.
 
-Register the public HTTPS URL with Telegram's `setWebhook` method. Set `url` to the Worker root or `/webhook`, `secret_token` to the exact webhook secret, and `allowed_updates` to `["message","channel_post","edited_channel_post","my_chat_member"]`. The public `GET /healthz` endpoint returns `{"ok":true}`.
+Click **Webhook → 一键校准 Webhook** in `/console` (or let the GitHub Actions deploy workflow sync an existing HTTPS webhook automatically) to register `/webhook` with Telegram using the Worker's stored secrets and subscribe to `["message","channel_post","edited_channel_post","my_chat_member"]`. The public `GET /healthz` endpoint returns `{"ok":true}`.
 
 ## Route and monitor posts
 

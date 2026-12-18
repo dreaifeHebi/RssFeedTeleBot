@@ -1,5 +1,5 @@
 import { canManageChat, parseCommand, verifyWebhookRequest } from './security.js';
-import { defaultTitle, ensureV2Migrated, first, run, statement, stats } from './storage.js';
+import { defaultTitle, ensureV2Migrated, first, rows, run, statement, stats } from './storage.js';
 import { entitiesToHtml, normalizeForDedup } from './render.js';
 import { escapeHtml, sendTelegramMessage, telegram } from './telegram.js';
 
@@ -65,15 +65,22 @@ async function handle(update, db, config, origin) {
   const msg = update.message || update.channel_post || update.edited_channel_post;
   if (!msg?.chat?.id) return;
   const chat = msg.chat, thread = String(msg.message_thread_id ?? '');
+  const handleName = chat.username ? '@' + chat.username : '';
+  const sameChat = "(chat_id=? OR (? != '' AND lower(chat_id)=lower(?)))";
+  const chatArgs = [String(chat.id), handleName, handleName];
   const body = msg.text ?? msg.caption ?? '';
   const html = () => entitiesToHtml(body, msg.entities ?? msg.caption_entities);
   if (!update.message || ['group','supergroup'].includes(chat.type)) {
     if (update.edited_channel_post && msg.message_id && !body.trim())
-      await run(db, 'DELETE FROM channel_posts WHERE chat_id=? AND message_id=?', String(chat.id), msg.message_id);
-    if (msg.message_id && body.trim() && await first(db,
-      'SELECT 1 FROM destinations WHERE chat_id=? AND thread_id=?', String(chat.id), thread))
-      await record(db, String(chat.id), thread, msg.message_id, html(), body,
-        !!(msg.photo || msg.video || msg.document || msg.animation), false, msg.date);
+      await run(db, `DELETE FROM channel_posts WHERE ${sameChat} AND message_id=?`, ...chatArgs, msg.message_id);
+    if (msg.message_id && body.trim()) {
+      const dests = await rows(db, `SELECT DISTINCT chat_id FROM destinations WHERE ${sameChat} AND thread_id=?`,
+        ...chatArgs, thread);
+      const rendered = dests.length ? html() : '';
+      const hasMedia = !!(msg.photo || msg.video || msg.document || msg.animation);
+      for (const { chat_id } of dests)
+        await record(db, chat_id, thread, msg.message_id, rendered, body, hasMedia, false, msg.date);
+    }
     if (update.edited_channel_post) return;
   } else if (chat.type === 'private' && !body.trimStart().startsWith('/')) {
     if (await canManageChat({ message: msg, config })) await relay(db, config, msg, body, html());
@@ -82,7 +89,7 @@ async function handle(update, db, config, origin) {
   const cmd = parseCommand(msg.text, config.botUsername)?.name;
   if (!['id','panel','menu','start'].includes(cmd) || (update.channel_post && cmd !== 'id')) return;
   const allowed = update.channel_post
-    ? canRegister(msg.from) || await first(db, 'SELECT 1 FROM destinations WHERE chat_id=? LIMIT 1', String(chat.id))
+    ? canRegister(msg.from) || await first(db, `SELECT 1 FROM destinations WHERE ${sameChat} LIMIT 1`, ...chatArgs)
     : await canManageChat({ message: msg, config,
       getChatMemberFn: async (chat_id, user_id) =>
         (await telegram(config.telegramBotToken, 'getChatMember', { chat_id, user_id })).result });

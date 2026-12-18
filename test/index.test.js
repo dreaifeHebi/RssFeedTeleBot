@@ -159,3 +159,10 @@ test('console groups feed and destination pills with wrapping and explains relay
   assert.match(html,/const tags = box\('tags'\)[\s\S]*tags\.append\(.*查重同步[\s\S]*tags\.append\(.*私聊代投[\s\S]*info\.append\(tags\)/);
   assert.match(html,/未设置 ADMIN_USER_IDS，仅目标聊天或频道的创建者和管理员可以私聊代投/);
 });
+
+test('console exposes one-click webhook calibration button and offline demo simulation', async () => {
+  const html = await (await workerFetch(new Request('https://worker.test/console'), {})).text();
+  assert.match(html, /id="webhook"[^>]*>Webhook<\/button>/);
+  assert.match(html, /Webhook 状态与校准/);
+  assert.match(html, /一键校准 Webhook/);
+});

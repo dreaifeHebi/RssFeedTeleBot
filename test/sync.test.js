@@ -362,3 +362,34 @@ test('failed relay confirmation cannot trigger another channel send',async t=>{
   assert.equal(sent.length,2);
   assert.equal(sent.filter(p=>p.chat_id===String(chat.id)).length,1);
 });
+
+test('channel destinations registered by @username match incoming numeric channel_post updates and edits', async t => {
+  const { api, webhook, poll, methods, sent, one } = await setup(t, { chatId: '@InkksDaily', kind: 'channel' },
+    method => method.startsWith('edit') ? error(400, "Bad Request: message can't be edited") : ok());
+  const channelChat = { id: -100998877, username: 'inkksdaily', type: 'channel', title: 'inkks的日常记录' };
+  await webhook('channel_post', { chat: channelChat, message_id: 77, caption: text, photo: [{}] }, 101);
+  assert.equal(one('SELECT chat_id FROM channel_posts').chat_id, '@InkksDaily');
+  assert.equal((await poll()).deliveriesSent, 1);
+  assert.deepEqual(methods, ['editMessageCaption', 'sendMessage']);
+  assert.equal(sent[1].chat_id, '@InkksDaily');
+  assert.deepEqual(sent[1].reply_parameters, { message_id: 77 });
+  assert.equal(sent[1].text, tag);
+  await webhook('edited_channel_post', { chat: channelChat, message_id: 77, caption: '   ', photo: [{}] }, 102);
+  assert.equal(one('SELECT count(*) n FROM channel_posts').n, 0);
+  await api('destinations/1', 'DELETE');
+});
+
+test('403 on editing a manual channel post falls back to reply, while 403 on bot-authored relay fails delivery', async t => {
+  const { post, dm, poll, methods, sent, one, db } = await setup(t, { defaultRelay: true }, (method) =>
+    method.startsWith('edit') ? error(403, 'Forbidden: not enough rights to edit messages') : ok());
+  await post({ caption: text, photo: [{}] });
+  assert.equal((await poll()).deliveriesSent, 1);
+  assert.deepEqual(methods, ['editMessageCaption', 'sendMessage']);
+  assert.deepEqual(sent[1].reply_parameters, { message_id: 45 });
+  assert.equal(sent[1].text, tag);
+
+  db.exec('DELETE FROM channel_posts; DELETE FROM deliveries; DELETE FROM feed_seen_items');
+  await dm({ text });
+  assert.equal(one('SELECT bot_authored FROM channel_posts').bot_authored, 1);
+  assert.equal((await poll()).deliveriesDead, 1);
+});

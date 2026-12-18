@@ -147,3 +147,66 @@ test('skipInitialFetch warns, defers seeding through failures, seed opt-out queu
   assert.equal(unseeded.feed.etag,'');
   assert.equal((await api('poll','POST')).deliveriesSent,1);
 });
+
+test('webhook status and calibration detect legacy v1 allowed_updates, enforce HTTPS and sync without exposing secrets', async t => {
+  const { env, api } = fixture(t);
+  const { workerFetch } = await import('../index.js');
+  let remote = { url: 'https://worker.test/', allowed_updates: ['message', 'callback_query'], pending_update_count: 2 };
+  let failSet = false, failGet = false;
+  const { sent } = fakeFetch(t, undefined, (payload, url) => {
+    if (url.endsWith('/getWebhookInfo'))
+      return failGet ? Response.json({ ok: false, error_code: 502, description: 'bad gateway' }, { status: 502 })
+        : Response.json({ ok: true, result: remote });
+    if (url.endsWith('/setWebhook')) {
+      if (failSet) return Response.json({ ok: false, error_code: 400, description: 'invalid webhook' }, { status: 400 });
+      remote = { url: payload.url, allowed_updates: payload.allowed_updates, pending_update_count: 0 };
+      return Response.json({ ok: true, result: true });
+    }
+    return Response.json({ ok: true });
+  });
+
+  assert.equal((await api('webhook', 'GET', undefined, {})).status, 401);
+  const legacy = await api('webhook');
+  assert.equal(legacy.status, 200);
+  assert.equal(legacy.urlAligned, true);
+  assert.equal(legacy.ready, false);
+  assert.deepEqual(legacy.missingUpdates, ['channel_post', 'edited_channel_post', 'my_chat_member']);
+  assert.equal(legacy.pendingUpdateCount, 2);
+  assert.doesNotMatch(JSON.stringify(legacy), /123:fake|webhook"\s*:/);
+
+  const httpRes = await workerFetch(new Request('http://localhost:8787/api/webhook', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + env.ADMIN_TOKEN }
+  }), env);
+  assert.equal(httpRes.status, 400);
+
+  const synced = await api('webhook', 'POST');
+  assert.equal(synced.status, 200);
+  assert.equal(synced.ready, true);
+  assert.equal(synced.url, 'https://worker.test/webhook');
+  assert.deepEqual(synced.missingUpdates, []);
+  assert.deepEqual(sent.find(p => p.secret_token), {
+    url: 'https://worker.test/webhook',
+    secret_token: 'webhook',
+    allowed_updates: ['message', 'channel_post', 'edited_channel_post', 'my_chat_member']
+  });
+
+  env.PUBLIC_BASE_URL = 'https://custom.example.com';
+  const mismatch = await api('webhook');
+  assert.equal(mismatch.urlAligned, false);
+  assert.equal(mismatch.ready, false);
+  const customHttp = await workerFetch(new Request('http://localhost:8787/api/webhook', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + env.ADMIN_TOKEN }
+  }), env);
+  assert.equal(customHttp.status, 200);
+  assert.equal((await customHttp.json()).url, 'https://custom.example.com/webhook');
+
+  remote = { url: 'https://custom.example.com' };
+  const implicitAll = await api('webhook');
+  assert.equal(implicitAll.ready, true);
+  assert.deepEqual(implicitAll.missingUpdates, []);
+
+  failSet = true;
+  assert.equal((await api('webhook', 'POST')).status, 502);
+  failGet = true;
+  assert.equal((await api('webhook')).status, 502);
+});

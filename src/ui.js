@@ -117,7 +117,7 @@ footer{bottom:0;top:auto;border-top:1px solid var(--line);border-bottom:0}
   <div id="banner" hidden>演示预览模式（本地模拟数据，未连接线上 D1）</div>
   <div class="top"><header class="wrap">
     <div class="brand"><span class="logo tile"></span>RSS 控制台</div><nav></nav>
-    <div class="flex"><button id="poll">立即轮询</button><button id="exit" class="quiet">退出登录</button></div>
+    <div class="flex"><button id="webhook" class="quiet">Webhook</button><button id="poll">立即轮询</button><button id="exit" class="quiet">退出登录</button></div>
   </header></div>
   <main class="wrap"><section class="metrics paper"></section>
     <div id="heading" class="title"></div>
@@ -238,11 +238,20 @@ function demoData() {
   const deliveries = ['dead','pending','pending','sent','sent'].map((status,i)=>({id:i+1,status,
     message:['Introducing Workers Builds','Shipping faster with Vercel','Design systems at scale','本周工具精选','A guide to SQLite'][i],
     targetTitle:destinations[i%3].title,createdAt:now()-i*245,attempts:i?0:10,lastError:i?'':'Telegram API error 403'}))
-  return {feeds,destinations,deliveries}
+  const requiredUpdates = ['message','channel_post','edited_channel_post','my_chat_member']
+  const webhook = {url:'https://rss-feed-bot.example.workers.dev/webhook',
+    expectedUrl:'https://rss-feed-bot.example.workers.dev/webhook',urlAligned:true,
+    allowedUpdates:['message','callback_query'],requiredUpdates,
+    missingUpdates:['channel_post','edited_channel_post','my_chat_member'],
+    pendingUpdateCount:0,lastErrorDate:null,lastErrorMessage:'',ready:false}
+  return {feeds,destinations,deliveries,webhook}
 }
 function simulate(path,method,body) {
   const [key,id,action] = path.split('/')
   let list = mock[key], item = list?.find(d=>d.id===Number(id))
+  if (key==='webhook') return method==='POST' ? Object.assign(mock.webhook,{
+    url:mock.webhook.expectedUrl,urlAligned:true,allowedUpdates:[...mock.webhook.requiredUpdates],
+    missingUpdates:[],ready:true}) : mock.webhook
   if (key==='poll') return {feedsSucceeded:mock.feeds.filter(f=>f.enabled).length,deliveriesSent:0}
   if (id==='preview'||action==='test') {
     const sampleItems = ['构建更快的边缘应用','从设计稿到上线的工作流','本周技术简报'].map((title,i)=>({
@@ -396,6 +405,31 @@ async function test(feed) {
   }
   drawer('抓取测试',panel)
 }
+async function openWebhook(sync=false) {
+  const info = await request('webhook',sync?'POST':'GET')
+  const [tone,badge] = info.ready ? ['green','监听正常（含频道手发帖）']
+    : !info.url ? ['red','尚未注册 Webhook']
+    : info.missingUpdates?.length ? ['red','缺少事件：'+info.missingUpdates.join(', ')]
+    : ['amber','地址与当前站点不一致']
+  const card = box('box stack',
+    box('tags',el('span','pill '+tone,badge)),
+    el('p','','当前绑定：'+(info.url||'未设置')),
+    ...(!info.urlAligned && info.expectedUrl ? [el('p','muted','期望地址：'+info.expectedUrl)] : []),
+    el('p','muted','监听事件：'+(info.allowedUpdates?.length ? info.allowedUpdates.join(', ')
+      : info.url ? 'Telegram 默认全量（含频道与私聊）' : '无')),
+    el('p','muted','待处理队列：'+(info.pendingUpdateCount??0)+' 条'))
+  if (info.lastErrorMessage)
+    card.append(el('p','red','最近报错：'+info.lastErrorMessage+(info.lastErrorDate?' · '+time(info.lastErrorDate):'')))
+  const panel = box('fields stack',card,
+    el('p','muted','直接使用 Worker 已配置的 BOT_TOKEN 与 WEBHOOK_SECRET 向 Telegram 注册 /webhook，并补齐 message、channel_post、edited_channel_post、my_chat_member 事件，无需手动找密钥。'))
+  if (state?.destinations?.some(d=>d.kind==='channel') && !state.destinations.some(d=>d.syncDedup))
+    panel.append(el('p','amber','提示：当前还没有频道开启「查重同步」，校准后请到「目标簿 → 编辑频道」勾选开启个人频道同内容查重。'))
+  panel.append(button('一键校准 Webhook',async()=>{
+    await openWebhook(true)
+    notify(demo?'已模拟校准 Webhook':'Webhook 已校准，频道手发帖监听已生效')
+  },'primary'))
+  drawer('Webhook 状态与校准',panel)
+}
 function edit(item={}) {
   const feeds = page==='feeds', updating = !!item.id
   const fields = box('fields stack'), form = el('form','',fields), controls = {}
@@ -493,6 +527,7 @@ async function start() {
   login.hidden=true
   app.hidden=false
 }
+$('#webhook').onclick = event=>perform(()=>openWebhook(false),event.currentTarget)
 $('#poll').onclick = event=>perform(async()=>{
   const result = await request('poll','POST')
   await refresh()

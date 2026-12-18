@@ -4,7 +4,9 @@ import { health, runScheduled } from './poller.js';
 import { sha256Hex } from './security.js';
 import { camel, defaultTitle, ensureV2Migrated, first, rows, run, seenStatements, statement, stats } from './storage.js';
 import { renderPayload } from './render.js';
-import { deliverPayload, resolveFeedDisplayName } from './telegram.js';
+import { deliverPayload, resolveFeedDisplayName, telegram } from './telegram.js';
+
+export const WEBHOOK_UPDATES = ['message', 'channel_post', 'edited_channel_post', 'my_chat_member'];
 
 export class HttpError extends Error {
   constructor(status, message) { super(message); this.status = status; }
@@ -17,6 +19,35 @@ function found(value) {
   return value;
 }
 const trim = value => String(value ?? '').trim();
+
+async function webhookStatus(config, origin) {
+  const res = await telegram(config.telegramBotToken, 'getWebhookInfo', {});
+  if (!res.ok) throw new HttpError(502, res.error);
+  const info = res.result || {}, currentUrl = String(info.url || '');
+  const base = config.publicBaseUrl || (origin.startsWith('https://') ? origin : '');
+  const expectedUrl = base ? base + '/webhook' : '';
+  const allowed = Array.isArray(info.allowed_updates) ? info.allowed_updates : null;
+  const missingUpdates = !currentUrl ? [...WEBHOOK_UPDATES]
+    : allowed?.length ? WEBHOOK_UPDATES.filter(u => !allowed.includes(u)) : [];
+  const urlAligned = Boolean(currentUrl) && (!base || [base, base + '/', expectedUrl].includes(currentUrl));
+  return {
+    url: currentUrl, expectedUrl, urlAligned, allowedUpdates: allowed, requiredUpdates: WEBHOOK_UPDATES,
+    missingUpdates, pendingUpdateCount: Number(info.pending_update_count || 0),
+    lastErrorDate: info.last_error_date ? Number(info.last_error_date) : null,
+    lastErrorMessage: String(info.last_error_message || ''),
+    ready: Boolean(currentUrl) && urlAligned && !missingUpdates.length
+  };
+}
+
+async function syncWebhook(config, origin) {
+  const base = config.publicBaseUrl || origin;
+  check(base.startsWith('https://'), 'Webhook 需要 HTTPS 地址，请在非本地环境操作或配置 PUBLIC_BASE_URL');
+  const res = await telegram(config.telegramBotToken, 'setWebhook', {
+    url: base + '/webhook', secret_token: config.webhookSecret, allowed_updates: WEBHOOK_UPDATES
+  });
+  if (!res.ok) throw new HttpError(502, res.error);
+  return webhookStatus(config, origin);
+}
 
 const xFlags = ['xIncludeQuotes','xIncludeReposts','xIncludeReplies','xReplyContext'];
 function booleans(body, keys) {
@@ -214,6 +245,8 @@ export async function api(request, url, env, config) {
     const type = body.type || 'rss', url = resolveUrl(config, type, body.input, body);
     return preview(url, type, await live(config, url));
   }
+  if (route === 'GET webhook') return webhookStatus(config, url.origin);
+  if (route === 'POST webhook') return syncWebhook(config, url.origin);
   if (route === 'POST poll') return runScheduled(env, config);
   await ensureV2Migrated(env);
   if (route === 'GET state') return state(db, config);
